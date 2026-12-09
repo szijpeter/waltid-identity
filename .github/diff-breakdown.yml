@@ -1,0 +1,56 @@
+$schema: https://raw.githubusercontent.com/szijpeter/diff-breakdown/d42c30f746cd204404b321fbae10693d82cd3ce7/diff-breakdown.schema.json
+version: 1
+title: walt.id Identity diff breakdown
+marker: "<!-- waltid-identity-diff-breakdown:v1 -->"
+presets: [kotlin-gradle, java-gradle, swift-package]
+
+modules:
+  roots:
+    - pattern: "waltid-applications/waltid-wallet-demo-compose/*"
+      name: "compose/$1"
+    - pattern: "waltid-applications/*"
+      name: "$1"
+    - pattern: "waltid-libraries/protocols/*"
+      name: "$1"
+
+categories:
+  - id: production
+    label: App / library source
+    include:
+      - "waltid-applications/waltid-wallet-demo-ios/iosApp/iosApp/**/*.swift"
+      - "waltid-applications/waltid-wallet-demo-shared-ios/Resources/**"
+
+  - id: test
+    label: Tests / verification
+    include:
+      - "waltid-applications/waltid-wallet-demo-ios/iosApp/{iosAppTests,iosAppUITests}/**"
+      - "**/src/*TestFixtures/**"
+
+  - id: generated
+    label: Generated / reference material
+    include:
+      - "**/src/visualTest/snapshots/**"
+
+platforms:
+  - id: android
+    label: Android
+    include:
+      - "waltid-applications/waltid-wallet-demo-compose/androidApp/src/**"
+      - "**/api/android/**"
+
+  - id: apple
+    label: Apple
+    include:
+      - "waltid-applications/waltid-wallet-demo-ios/iosApp/**"
+      - "waltid-applications/waltid-wallet-demo-shared-ios/**"
+      - "waltid-libraries/protocols/waltid-wallet-sdk-ios/**"
+
+  - id: common
+    label: Common
+    include: ["**/src/*TestFixtures/**"]
+
+  - id: shared-mobile
+    label: Shared mobile
+    include: ["**/src/{mobileMain,mobileTest,mobileUiTest}/**"]
+
+views: [composition, status, modules, platforms, api]
