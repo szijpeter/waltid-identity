@@ -1,16 +1,19 @@
-FROM docker.io/node:alpine AS buildstage
-COPY ./package.json /build/
+# Debian/glibc, not Alpine: Node + npm + better-sqlite3 deadlock under QEMU on musl.
+FROM node:24-slim AS buildstage
 WORKDIR /build
-RUN npm install
+COPY package.json package-lock.json ./
+RUN npm config set fetch-retries 5 \
+    && npm config set fetch-retry-mintimeout 20000 \
+    && npm config set fetch-retry-maxtimeout 120000 \
+    && npm ci --legacy-peer-deps --no-audit --no-fund
 COPY ./ /build
 
 RUN npm run build
-# RUN
-FROM docker.io/node:alpine
 
-# Create non-root user
-RUN addgroup -g 10001 -S appgroup && \
-    adduser -u 10001 -S appuser -G appgroup
+FROM node:24-slim
+
+RUN groupadd --gid 10001 appgroup && \
+    useradd --uid 10001 --gid appgroup --no-create-home --home-dir /app --shell /usr/sbin/nologin appuser
 
 COPY --from=buildstage --chown=appuser:appgroup /build/.output/ /app
 WORKDIR /app

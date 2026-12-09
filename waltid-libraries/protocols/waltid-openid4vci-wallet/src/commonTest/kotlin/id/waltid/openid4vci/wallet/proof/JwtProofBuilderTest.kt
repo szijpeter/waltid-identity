@@ -4,22 +4,32 @@ import id.walt.crypto.keys.Key
 import id.walt.crypto.keys.KeyMeta
 import id.walt.crypto.keys.KeyType
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 
 class MockKey(
     val kid: String? = null,
     override val keyType: KeyType = KeyType.Ed25519,
 ) : Key() {
+    var signedPayload: JsonObject? = null
+
     override suspend fun getKeyId(): String = kid ?: "mock-kid"
     override suspend fun getThumbprint(): String = "mock-thumbprint"
     override suspend fun exportJWK(): String = """{"kty":"OKP","crv":"Ed25519","x":"..."}"""
     override suspend fun exportJWKObject(): JsonObject = JsonObject(emptyMap())
     override val hasPrivateKey: Boolean = true
-    override suspend fun signJws(plaintext: ByteArray, headers: Map<String, JsonElement>): String = "mock.jwt.proof"
+    override suspend fun signJws(plaintext: ByteArray, headers: Map<String, JsonElement>): String {
+        signedPayload = Json.parseToJsonElement(plaintext.decodeToString()).jsonObject
+        return "mock.jwt.proof"
+    }
     override suspend fun getPublicKey(): Key = this
     override suspend fun getMeta(): KeyMeta = throw NotImplementedError()
     override suspend fun deleteKey(): Boolean = true
@@ -46,11 +56,12 @@ class JwtProofBuilderTest {
         val keyId = "did:key:123"
         val mockKey = MockKey(kid = keyId)
 
-        val proof = builder.buildJwtProof(
+        val proof = builder.buildProof(
             key = mockKey,
             audience = audience,
             nonce = nonce,
-            keyId = keyId
+            binding = ProofKeyBinding.KeyId(keyId),
+            clientId = null,
         )
 
         assertNotNull(proof.jwt)
@@ -61,14 +72,63 @@ class JwtProofBuilderTest {
     fun testBuildJwtProofWithJwk() = runTest {
         val mockKey = MockKey()
 
-        val proof = builder.buildJwtProof(
+        val proof = builder.buildProof(
             key = mockKey,
             audience = audience,
             nonce = nonce,
-            includeJwk = true
+            binding = ProofKeyBinding.Jwk,
+            clientId = null,
         )
 
         assertNotNull(proof.jwt)
         assertEquals("mock.jwt.proof", proof.jwt!!.first())
+    }
+
+    @Test
+    fun proofWithoutNonceOmitsNonceClaim() = runTest {
+        val mockKey = MockKey()
+
+        val proof = builder.buildProof(
+            key = mockKey,
+            audience = audience,
+            nonce = null,
+            binding = ProofKeyBinding.Jwk,
+            clientId = null,
+        )
+
+        assertEquals("mock.jwt.proof", proof.jwt!!.first())
+        assertFalse("nonce" in requireNotNull(mockKey.signedPayload))
+        assertFalse("iss" in mockKey.signedPayload!!)
+    }
+
+    @Test
+    fun proofWithClientIdWritesIssClaim() = runTest {
+        val mockKey = MockKey()
+
+        builder.buildProof(
+            key = mockKey,
+            audience = audience,
+            nonce = nonce,
+            binding = ProofKeyBinding.Jwk,
+            clientId = "eudiw-abca",
+        )
+
+        assertEquals("eudiw-abca", requireNotNull(mockKey.signedPayload)["iss"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun blankClientIdIsRejected() = runTest {
+        val mockKey = MockKey()
+
+        val error = assertFailsWith<IllegalArgumentException> {
+            builder.buildProof(
+                key = mockKey,
+                audience = audience,
+                nonce = nonce,
+                binding = ProofKeyBinding.Jwk,
+                clientId = "  ",
+            )
+        }
+        assertEquals("Client id (iss) cannot be blank", error.message)
     }
 }

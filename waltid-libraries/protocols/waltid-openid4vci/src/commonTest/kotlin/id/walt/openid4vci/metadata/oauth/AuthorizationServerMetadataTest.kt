@@ -3,6 +3,8 @@ package id.walt.openid4vci.metadata.oauth
 import id.walt.openid4vci.GrantType
 import id.walt.openid4vci.ResponseMode
 import id.walt.openid4vci.ResponseType
+import id.walt.openid4vci.clientauth.ClientAuthenticationMethods
+import id.walt.openid4vci.clientauth.attestation.ClientAttestationSigningAlgorithms
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -30,7 +32,20 @@ class AuthorizationServerMetadataTest {
     }
 
     @Test
-    fun `response types supported is required`() {
+    fun `challenge endpoint must be a host-bearing URL without a fragment`() {
+        assertFailsWith<IllegalArgumentException> {
+            AuthorizationServerMetadata(
+                issuer = "https://issuer.example",
+                authorizationEndpoint = "https://issuer.example/authorize",
+                tokenEndpoint = "https://issuer.example/token",
+                responseTypesSupported = setOf(ResponseType.CODE.value),
+                challengeEndpoint = "https://issuer.example/challenge#fragment",
+            )
+        }
+    }
+
+    @Test
+    fun `response types must not contain blank entries`() {
         assertFailsWith<IllegalArgumentException> {
             AuthorizationServerMetadata(
                 issuer = "https://issuer.example",
@@ -76,14 +91,27 @@ class AuthorizationServerMetadataTest {
         assertEquals(setOf(ResponseType.CODE.value), metadata.responseTypesSupported)
         assertEquals(setOf(ResponseMode.QUERY.value, ResponseMode.FRAGMENT.value), metadata.responseModesSupported)
         assertEquals(setOf("attest_jwt_client_auth"), metadata.tokenEndpointAuthMethodsSupported)
-        assertEquals(setOf("ES256"), metadata.clientAttestationSigningAlgValuesSupported)
-        assertEquals(setOf("ES256"), metadata.clientAttestationPopSigningAlgValuesSupported)
+        assertEquals(
+            ClientAttestationSigningAlgorithms.SUPPORTED_JWS_ALGORITHMS,
+            metadata.clientAttestationSigningAlgValuesSupported,
+        )
+        assertEquals(
+            ClientAttestationSigningAlgorithms.SUPPORTED_JWS_ALGORITHMS,
+            metadata.clientAttestationPopSigningAlgValuesSupported,
+        )
         assertEquals(setOf("ES256"), metadata.dpopSigningAlgValuesSupported)
+        assertEquals(true, metadata.preAuthorizedGrantAnonymousAccessSupported)
+        assertEquals(true, metadata.authorizationResponseIssParameterSupported)
         assertEquals(null, metadata.codeChallengeMethodsSupported)
-        assertEquals(null, metadata.pushedAuthorizationRequestEndpoint)
+        assertEquals("https://issuer.example/par", metadata.pushedAuthorizationRequestEndpoint)
+        assertEquals(false, metadata.requirePushedAuthorizationRequests)
         assertEquals(null, metadata.statusListAggregationEndpoint)
         assertEquals(
-            setOf(GrantType.AuthorizationCode.value, GrantType.PreAuthorizedCode.value),
+            setOf(
+                GrantType.AuthorizationCode.value,
+                GrantType.PreAuthorizedCode.value,
+                GrantType.RefreshToken.value
+            ),
             metadata.grantTypesSupported,
         )
     }
@@ -105,8 +133,10 @@ class AuthorizationServerMetadataTest {
             dpopSigningAlgValuesSupported = setOf("ES384"),
             codeChallengeMethodsSupported = listOf("S256"),
             pushedAuthorizationRequestEndpointPath = "/oauth2/par",
+            challengeEndpointPath = "/oauth2/challenge",
             requirePushedAuthorizationRequests = true,
             statusListAggregationEndpointPath = "/oauth2/status-list-aggregation",
+            authorizationResponseIssParameterSupported = true,
         )
 
         assertEquals("https://issuer.example", metadata.issuer)
@@ -123,11 +153,14 @@ class AuthorizationServerMetadataTest {
         assertEquals(setOf("ES384"), metadata.dpopSigningAlgValuesSupported)
         assertEquals(listOf("S256"), metadata.codeChallengeMethodsSupported)
         assertEquals("https://issuer.example/oauth2/par", metadata.pushedAuthorizationRequestEndpoint)
+        assertEquals("https://issuer.example/oauth2/challenge", metadata.challengeEndpoint)
         assertEquals(
             "https://issuer.example/oauth2/status-list-aggregation",
             metadata.statusListAggregationEndpoint
         )
         assertEquals(true, metadata.requirePushedAuthorizationRequests)
+        assertEquals(true, metadata.preAuthorizedGrantAnonymousAccessSupported)
+        assertEquals(true, metadata.authorizationResponseIssParameterSupported)
     }
 
     @Test
@@ -162,6 +195,34 @@ class AuthorizationServerMetadataTest {
                 responseTypesSupported = setOf(ResponseType.CODE.value),
                 tokenEndpointAuthMethodsSupported = setOf("private_key_jwt"),
                 tokenEndpointAuthSigningAlgValuesSupported = setOf("none"),
+            )
+        }
+    }
+
+    @Test
+    fun `attest jwt client auth requires attestation signing algs`() {
+        assertFailsWith<IllegalArgumentException> {
+            AuthorizationServerMetadata(
+                issuer = "https://issuer.example",
+                authorizationEndpoint = "https://issuer.example/authorize",
+                tokenEndpoint = "https://issuer.example/token",
+                responseTypesSupported = setOf(ResponseType.CODE.value),
+                tokenEndpointAuthMethodsSupported = setOf(ClientAuthenticationMethods.ATTEST_JWT_CLIENT_AUTH),
+                clientAttestationPopSigningAlgValuesSupported = setOf("ES256"),
+            )
+        }
+    }
+
+    @Test
+    fun `attest jwt client auth requires attestation pop signing algs`() {
+        assertFailsWith<IllegalArgumentException> {
+            AuthorizationServerMetadata(
+                issuer = "https://issuer.example",
+                authorizationEndpoint = "https://issuer.example/authorize",
+                tokenEndpoint = "https://issuer.example/token",
+                responseTypesSupported = setOf(ResponseType.CODE.value),
+                tokenEndpointAuthMethodsSupported = setOf(ClientAuthenticationMethods.ATTEST_JWT_CLIENT_AUTH),
+                clientAttestationSigningAlgValuesSupported = setOf("ES256"),
             )
         }
     }

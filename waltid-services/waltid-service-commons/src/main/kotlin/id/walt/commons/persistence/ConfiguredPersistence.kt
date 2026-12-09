@@ -9,16 +9,23 @@ import redis.clients.jedis.JedisPooled
 import redis.clients.jedis.UnifiedJedis
 import kotlin.time.Duration
 
-class ConfiguredPersistence<V : Any>(
+class ConfiguredPersistence<V : Any> @JvmOverloads constructor(
     discriminator: String,
     defaultExpiration: Duration,
     val encoding: (V) -> String,
     val decoding: (String) -> V,
-) : Persistence<V>(discriminator, defaultExpiration) {
+    config: PersistenceConfiguration = configuredBackend,
+) : Persistence<V>(discriminator, defaultExpiration), AutoCloseable {
+
+    /** A configured store without expiry, for records whose lifetime is not a session TTL. */
+    constructor(discriminator: String, encoding: (V) -> String, decoding: (String) -> V) :
+        this(discriminator, Duration.INFINITE, encoding, decoding)
 
     companion object {
-        private val config =
-            if (FeatureManager.isFeatureEnabled(CommonsFeatureCatalog.persistenceFeature)) ConfigManager.getConfig<PersistenceConfiguration>() else PersistenceConfiguration()
+        val configuredBackend: PersistenceConfiguration by lazy {
+            if (FeatureManager.isFeatureEnabled(CommonsFeatureCatalog.persistenceFeature)) ConfigManager.getConfig()
+            else PersistenceConfiguration()
+        }
     }
 
     val underlyingPersistence: Persistence<V> = when (config.type) {
@@ -35,14 +42,24 @@ class ConfiguredPersistence<V : Any>(
                 else -> JedisCluster(nodes, config.user, config.password)
             }
 
-            RedisPersistence(discriminator, defaultExpiration, encoding, decoding, jedis)
+            RedisPersistence(discriminator, defaultExpiration.takeUnless { it.isInfinite() }, encoding, decoding, jedis)
         }
 
         else -> throw IllegalArgumentException("Unknown persistence type ${config.type}")
     }
 
+    override fun close() {
+        (underlyingPersistence as? RedisPersistence<*>)?.pool?.close()
+    }
+
     override fun get(id: String): V? = underlyingPersistence[id]
     override fun remove(id: String) = underlyingPersistence.remove(id)
+    override fun getAndRemove(id: String): V? = underlyingPersistence.getAndRemove(id)
+    override fun compareAndSet(id: String, expected: V?, replacement: V, ttl: Duration?): Boolean =
+        underlyingPersistence.compareAndSet(id, expected, replacement, ttl)
+
+    override fun retainForAtLeast(id: String, ttl: Duration): Boolean = underlyingPersistence.retainForAtLeast(id, ttl)
+
     override fun contains(id: String): Boolean = underlyingPersistence.contains(id)
     override fun listAllKeys(): Set<String> = underlyingPersistence.listAllKeys()
 

@@ -1,8 +1,11 @@
 package id.walt.openid4vci.metadata.oauth
 
 import id.walt.openid4vci.GrantType
+import id.walt.openid4vci.dpop.DPoPConstants
 import id.walt.openid4vci.ResponseMode
 import id.walt.openid4vci.ResponseType
+import id.walt.openid4vci.clientauth.ClientAuthenticationMethods
+import id.walt.openid4vci.clientauth.attestation.ClientAttestationSigningAlgorithms
 import io.ktor.http.Url
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KeepGeneratedSerializer
@@ -47,6 +50,7 @@ data class AuthorizationServerMetadata(
     val registrationEndpoint: String? = null,
     @SerialName("scopes_supported")
     val scopesSupported: Set<String>? = null,
+    /** Empty denotes omission by a pre-authorized-only issuer under OID4VCI 1.0 section 12.2.4. */
     @SerialName("response_types_supported")
     val responseTypesSupported: Set<String>,
     @SerialName("response_modes_supported")
@@ -67,6 +71,8 @@ data class AuthorizationServerMetadata(
     val pushedAuthorizationRequestEndpoint: String? = null,
     @SerialName("require_pushed_authorization_requests")
     val requirePushedAuthorizationRequests: Boolean? = null,
+    @SerialName("authorization_response_iss_parameter_supported")
+    val authorizationResponseIssParameterSupported: Boolean? = null,
     @SerialName("service_documentation")
     val serviceDocumentation: String? = null,
     @SerialName("ui_locales_supported")
@@ -95,7 +101,12 @@ data class AuthorizationServerMetadata(
     val preAuthorizedGrantAnonymousAccessSupported: Boolean? = null,
     @SerialName("status_list_aggregation_endpoint")
     val statusListAggregationEndpoint: String? = null,
+    @SerialName("challenge_endpoint")
+    val challengeEndpoint: String? = null,
     val customParameters: Map<String, JsonElement>? = null,
+    /** RFC 8414 section 2.1: compact JWS attesting to authorization server metadata. */
+    @SerialName("signed_metadata")
+    val signedMetadata: String? = null,
 ) {
     init {
         // RFC 8414 §2: issuer is REQUIRED
@@ -106,8 +117,8 @@ data class AuthorizationServerMetadata(
         // RFC 8414 §2: issuer must be a valid URL without query/fragment.
         validateIssuerUrl(issuer)
 
-        // RFC 8414 §2: response_types_supported is REQUIRED.
-        require(responseTypesSupported.isNotEmpty()) {
+        // OID4VCI 1.0 §12.2.4 permits omission only for the sole pre-authorized grant.
+        require(responseTypesSupported.isNotEmpty() || grantTypesSupported == setOf(GrantType.PreAuthorizedCode.value)) {
             "Authorization server response_types_supported is required"
         }
         require(responseTypesSupported.none { it.isBlank() }) {
@@ -174,6 +185,7 @@ data class AuthorizationServerMetadata(
 
         // RFC 8414 §2: Validate jwks_uri if present
         jwksUri?.let { validateUrl("jwks_uri", it) }
+        challengeEndpoint?.let { validateUrl("challenge_endpoint", it) }
         statusListAggregationEndpoint?.let { validateUrl("status_list_aggregation_endpoint", it) }
 
         // RFC 8414 §2: "none" is not a valid JWS alg for token endpoint JWT auth.
@@ -183,11 +195,18 @@ data class AuthorizationServerMetadata(
             }
         }
 
-        // RFC 8414 §2: signing algs are required for private_key_jwt and client_secret_jwt.
+        // RFC 8414 §2: signing algorithms are required for private_key_jwt and client_secret_jwt.
         tokenEndpointAuthMethodsSupported?.let { methods ->
             val requiresSigningAlgs = methods.contains("private_key_jwt") || methods.contains("client_secret_jwt")
             require(!requiresSigningAlgs || !tokenEndpointAuthSigningAlgValuesSupported.isNullOrEmpty()) {
                 "Authorization server token_endpoint_auth_signing_alg_values_supported is required when using JWT auth methods"
+            }
+            val requiresAttestationAlgorithms = methods.contains(ClientAuthenticationMethods.ATTEST_JWT_CLIENT_AUTH)
+            require(!requiresAttestationAlgorithms || !clientAttestationSigningAlgValuesSupported.isNullOrEmpty()) {
+                "Authorization server client_attestation_signing_alg_values_supported is required when using attest_jwt_client_auth"
+            }
+            require(!requiresAttestationAlgorithms || !clientAttestationPopSigningAlgValuesSupported.isNullOrEmpty()) {
+                "Authorization server client_attestation_pop_signing_alg_values_supported is required when using attest_jwt_client_auth"
             }
         }
 
@@ -205,20 +224,29 @@ data class AuthorizationServerMetadata(
             tokenEndpointPath: String = "/token",
             jwksUriPath: String = "/jwks",
             responseTypesSupported: Set<String> = setOf(ResponseType.CODE.value),
-            responseModesSupported: Set<String>? = setOf(ResponseMode.QUERY.value, ResponseMode.FRAGMENT.value),
+            responseModesSupported: Set<String>? = setOf(
+                ResponseMode.QUERY.value,
+                ResponseMode.FRAGMENT.value
+            ),
             grantTypesSupported: Set<String>? = setOf(
                 GrantType.AuthorizationCode.value,
                 GrantType.PreAuthorizedCode.value,
+                GrantType.RefreshToken.value,
             ),
-            tokenEndpointAuthMethodsSupported: Set<String>? = setOf("attest_jwt_client_auth"),
+            tokenEndpointAuthMethodsSupported: Set<String>? = setOf(ClientAuthenticationMethods.ATTEST_JWT_CLIENT_AUTH),
             tokenEndpointAuthSigningAlgValuesSupported: Set<String>? = null,
-            clientAttestationSigningAlgValuesSupported: Set<String>? = setOf("ES256"),
-            clientAttestationPopSigningAlgValuesSupported: Set<String>? = setOf("ES256"),
-            dpopSigningAlgValuesSupported: Set<String>? = setOf("ES256"),
+            clientAttestationSigningAlgValuesSupported: Set<String>? =
+                ClientAttestationSigningAlgorithms.SUPPORTED_JWS_ALGORITHMS,
+            clientAttestationPopSigningAlgValuesSupported: Set<String>? =
+                ClientAttestationSigningAlgorithms.SUPPORTED_JWS_ALGORITHMS,
+            dpopSigningAlgValuesSupported: Set<String>? = DPoPConstants.SUPPORTED_SIGNING_ALGORITHMS,
             codeChallengeMethodsSupported: List<String>? = null,
-            requirePushedAuthorizationRequests: Boolean? = null,
-            pushedAuthorizationRequestEndpointPath: String? = null,
+            requirePushedAuthorizationRequests: Boolean? = false,
+            pushedAuthorizationRequestEndpointPath: String? = "/par",
             statusListAggregationEndpointPath: String? = null,
+            preAuthorizedGrantAnonymousAccessSupported: Boolean? = true,
+            authorizationResponseIssParameterSupported: Boolean? = true,
+            challengeEndpointPath: String? = null,
         ): AuthorizationServerMetadata {
             val normalized = baseUrl.trimEnd('/')
             val parEndpoint = pushedAuthorizationRequestEndpointPath?.let { normalized + it }
@@ -238,7 +266,10 @@ data class AuthorizationServerMetadata(
                 codeChallengeMethodsSupported = codeChallengeMethodsSupported,
                 requirePushedAuthorizationRequests = requirePushedAuthorizationRequests,
                 pushedAuthorizationRequestEndpoint = parEndpoint,
+                challengeEndpoint = challengeEndpointPath?.let { normalized + it },
                 statusListAggregationEndpoint = statusListAggregationEndpointPath?.let { normalized + it },
+                preAuthorizedGrantAnonymousAccessSupported = preAuthorizedGrantAnonymousAccessSupported,
+                authorizationResponseIssParameterSupported = authorizationResponseIssParameterSupported,
             )
         }
 
@@ -286,15 +317,18 @@ internal object AuthorizationServerMetadataSerializer : KSerializer<Authorizatio
             ?: error("AuthorizationServerMetadataSerializer only supports JSON")
         val base = buildJsonObject {
             put("issuer", JsonPrimitive(value.issuer))
+            value.signedMetadata?.let { put("signed_metadata", JsonPrimitive(it)) }
             value.authorizationEndpoint?.let { put("authorization_endpoint", JsonPrimitive(it)) }
             value.tokenEndpoint?.let { put("token_endpoint", JsonPrimitive(it)) }
             value.jwksUri?.let { put("jwks_uri", JsonPrimitive(it)) }
-            put("response_types_supported", value.responseTypesSupported.toJsonArray())
+            value.responseTypesSupported.takeIf { it.isNotEmpty() }
+                ?.let { put("response_types_supported", it.toJsonArray()) }
             value.responseModesSupported?.takeIf { it.isNotEmpty() }
                 ?.let { put("response_modes_supported", it.toJsonArray()) }
             value.tokenEndpointAuthMethodsSupported?.takeIf { it.isNotEmpty() }
                 ?.let { put("token_endpoint_auth_methods_supported", it.toJsonArray()) }
-            value.grantTypesSupported?.takeIf { it.isNotEmpty() }?.let { put("grant_types_supported", it.toJsonArray()) }
+            value.grantTypesSupported?.takeIf { it.isNotEmpty() }
+                ?.let { put("grant_types_supported", it.toJsonArray()) }
             value.tokenEndpointAuthSigningAlgValuesSupported?.takeIf { it.isNotEmpty() }
                 ?.let { put("token_endpoint_auth_signing_alg_values_supported", it.toJsonArray()) }
             value.clientAttestationSigningAlgValuesSupported?.takeIf { it.isNotEmpty() }
@@ -303,9 +337,23 @@ internal object AuthorizationServerMetadataSerializer : KSerializer<Authorizatio
                 ?.let { put("client_attestation_pop_signing_alg_values_supported", it.toJsonArray()) }
             value.dpopSigningAlgValuesSupported?.takeIf { it.isNotEmpty() }
                 ?.let { put("dpop_signing_alg_values_supported", it.toJsonArray()) }
-            value.pushedAuthorizationRequestEndpoint?.let { put("pushed_authorization_request_endpoint", JsonPrimitive(it)) }
+            value.pushedAuthorizationRequestEndpoint?.let {
+                put(
+                    "pushed_authorization_request_endpoint",
+                    JsonPrimitive(it)
+                )
+            }
             value.registrationEndpoint?.let { put("registration_endpoint", JsonPrimitive(it)) }
-            value.requirePushedAuthorizationRequests?.let { put("require_pushed_authorization_requests", JsonPrimitive(it)) }
+            value.challengeEndpoint?.let { put("challenge_endpoint", JsonPrimitive(it)) }
+            value.requirePushedAuthorizationRequests?.let {
+                put(
+                    "require_pushed_authorization_requests",
+                    JsonPrimitive(it)
+                )
+            }
+            value.authorizationResponseIssParameterSupported?.let {
+                put("authorization_response_iss_parameter_supported", JsonPrimitive(it))
+            }
             value.scopesSupported?.takeIf { it.isNotEmpty() }?.let { put("scopes_supported", it.toJsonArray()) }
             value.serviceDocumentation?.let { put("service_documentation", JsonPrimitive(it)) }
             value.uiLocalesSupported?.takeIf { it.isNotEmpty() }?.let { put("ui_locales_supported", it.toJsonArray()) }
@@ -345,8 +393,13 @@ internal object AuthorizationServerMetadataSerializer : KSerializer<Authorizatio
         val jsonDecoder = decoder as? JsonDecoder
             ?: error("AuthorizationServerMetadataSerializer only supports JSON")
         val element = jsonDecoder.decodeJsonElement().jsonObject
+        val grantTypes = element.stringSet("grant_types_supported")
         val responseTypes = element.stringSet("response_types_supported")
-            ?: error("Authorization server response_types_supported is required")
+            ?: if ("response_types_supported" !in element && grantTypes == setOf(GrantType.PreAuthorizedCode.value)) emptySet()
+            else error("Authorization server response_types_supported is required")
+        require("response_types_supported" !in element || responseTypes.isNotEmpty()) {
+            "Authorization server response_types_supported must not be empty"
+        }
         val customParameters = element.filterKeys { it !in knownKeys }.takeIf { it.isNotEmpty() }
         return AuthorizationServerMetadata(
             issuer = element.string("issuer") ?: error("Authorization server issuer is required"),
@@ -354,10 +407,11 @@ internal object AuthorizationServerMetadataSerializer : KSerializer<Authorizatio
             tokenEndpoint = element.string("token_endpoint"),
             jwksUri = element.string("jwks_uri"),
             registrationEndpoint = element.string("registration_endpoint"),
+            challengeEndpoint = element.string("challenge_endpoint"),
             scopesSupported = element.stringSet("scopes_supported"),
             responseTypesSupported = responseTypes,
             responseModesSupported = element.stringSet("response_modes_supported"),
-            grantTypesSupported = element.stringSet("grant_types_supported"),
+            grantTypesSupported = grantTypes,
             tokenEndpointAuthMethodsSupported = element.stringSet("token_endpoint_auth_methods_supported"),
             tokenEndpointAuthSigningAlgValuesSupported =
                 element.stringSet("token_endpoint_auth_signing_alg_values_supported"),
@@ -368,6 +422,8 @@ internal object AuthorizationServerMetadataSerializer : KSerializer<Authorizatio
             dpopSigningAlgValuesSupported = element.stringSet("dpop_signing_alg_values_supported"),
             pushedAuthorizationRequestEndpoint = element.string("pushed_authorization_request_endpoint"),
             requirePushedAuthorizationRequests = element.bool("require_pushed_authorization_requests"),
+            authorizationResponseIssParameterSupported =
+                element.bool("authorization_response_iss_parameter_supported"),
             serviceDocumentation = element.string("service_documentation"),
             uiLocalesSupported = element.stringSet("ui_locales_supported"),
             opPolicyUri = element.string("op_policy_uri"),
@@ -386,6 +442,7 @@ internal object AuthorizationServerMetadataSerializer : KSerializer<Authorizatio
                 element.bool("pre-authorized_grant_anonymous_access_supported"),
             statusListAggregationEndpoint = element.string("status_list_aggregation_endpoint"),
             customParameters = customParameters,
+            signedMetadata = element.string("signed_metadata"),
         )
     }
 }

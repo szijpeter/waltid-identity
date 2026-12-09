@@ -27,14 +27,14 @@ kotlin {
         commonTest.dependencies {
             implementation(kotlin("test-common"))
             implementation(kotlin("test-annotations-common"))
-            implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+            implementation(identityLibs.kotlinx.coroutines.test)
         }
         jvmMain.dependencies {
             // Coroutines
-            implementation("org.jetbrains.kotlinx:kotlinx-coroutines-jdk8:1.10.2")
+            implementation(identityLibs.kotlinx.coroutines.jdk8)
 
             // OCI
-            implementation("com.oracle.oci.sdk:oci-java-sdk-shaded-full:3.81.2")
+            implementation(identityLibs.oci.sdk)
 
             // JOSE
             implementation(identityLibs.nimbus.jose.jwt)
@@ -46,7 +46,7 @@ kotlin {
             implementation(identityLibs.kotlinx.serialization.json)
 
             // Logging
-            implementation("org.slf4j:slf4j-simple:2.0.17")
+            implementation(identityLibs.slf4j.simple)
 
             // Test
             implementation(kotlin("test"))

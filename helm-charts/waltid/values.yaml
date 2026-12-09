@@ -1,86 +1,152 @@
-issuer:
-  ingress:
-    ingressClassName: "nginx"
-    clusterIssuer: letsencrypt-prod
-    tls:
-      - hosts:
-          - issuer.portal.test.waltid.cloud
-        secretName: issuer-portal-tls
-    host: issuer.portal.test.waltid.cloud
-
-verifier:
-  webConfig:
-    verifierServiceConf: baseUrl = "https://verifier.portal.test.waltid.cloud"
-    entraConf:  callbackUrl = "https://verifier.portal.test.waltid.cloud/entra/verification-callback/"
-  ingress:
-    ingressClassName: "nginx"
-    clusterIssuer: letsencrypt-prod
-    tls:
-      - hosts:
-          - verifier.portal.test.waltid.cloud
-        secretName: verifier-portal-tls
-    host: verifier.portal.test.waltid.cloud
-
-portal:
+issuer2:
+  api:
+    containerPort: 7005
+    image:
+      repository: waltid/issuer-api2
+      tag: latest
+      imagePullPolicy: Always
+  configMountPath: /waltid-issuer-api2/config
   env:
-    NEXT_PUBLIC_VC_REPO: "https://credentials.walt.id"
-    NEXT_PUBLIC_ISSUER: "https://issuer.portal.test.waltid.cloud"
-    NEXT_PUBLIC_VERIFIER: "https://verifier.portal.test.waltid.cloud"
-    NEXT_PUBLIC_WALLET: "https://wallet.test.waltid.cloud"
+    ISSUER2_BASE_URL: "https://{{ .Values.ingress.host }}"
+  configFiles:
+    _features.conf: |-
+      enabledFeatures = [
+          entra
+      ]
   ingress:
-    ingressClassName: "nginx"
+    ingressClassName: "traefik"
     clusterIssuer: letsencrypt-prod
     tls:
       - hosts:
-          - portal.test.waltid.cloud
-        secretName: portal-tls
-    host: portal.test.waltid.cloud
+          - issuer2.portal.test.waltid.cloud
+        secretName: issuer2-tls-secret
+    host: issuer2.portal.test.waltid.cloud
 
-web-wallet:
-  pvc:
-    dataVolumeClaim:
-      accessMode: ReadWriteOnce
-      storageClass: azure-managed-standardssd-retain
-      storageRequest: 1Gi
-  walletConfig:
-    oidcConf: |-
-      publicBaseUrl = "https://wallet-dev.test.waltid.cloud"
-      providerName = keycloak
-      oidcRealm = "https://keycloak.walt-test.cloud/realms/waltid-keycloak-ktor"
-      oidcJwks = "${oidcRealm}/protocol/openid-connect/certs"
-      authorizeUrl = "${oidcRealm}/protocol/openid-connect/auth"
-      accessTokenUrl = "${oidcRealm}/protocol/openid-connect/token"
-      logoutUrl = "${oidcRealm}/protocol/openid-connect/logout"
-      clientId = "wallet_backend_prod"
-      clientSecret = "__DEFAULT_KEYCLOAK_CLIENT_SECRET__"
-      keycloakUserApi = "https://keycloak.walt-test.cloud/admin/realms/waltid-keycloak-ktor/users"
-      jwksCache = {
-          cacheSize = 10
-          cacheExpirationHours = 24
-          rateLimit: {
-              bucketSize: 10
-              refillRateMinutes: 1
-          }
-      }
-    authConf: |-
-      encryptionKey = "oshaaddgtwcqvcsg"
-      signKey = "gyccmrunkqwnzswl"
-      tokenKey = "bsbybnzroezpsttdeerwjiymkqzzlxqz"
-      tokenLifetime = "30"
-      audTokenClaim = "https://wallet.walt.id"
-      issTokenClaim = "https://wallet.walt.id"
-  web:
-    credentialsRepository:
-      host: credentials.walt.id
-    devUi:
-      host: wallet-dev.test.waltid.cloud
-    demoUi:
-      host: wallet.test.waltid.cloud
+verifier2:
+  api:
+    containerPort: 7004
+    image:
+      repository: waltid/verifier-api2
+      tag: latest
+      imagePullPolicy: Always
+  configMountPath: /waltid-verifier-api2/config
+  configFiles:
+    verifier-service.conf: |-
+      # Unsigned sessions omit clientId, key, and x5c so verifier2 binds redirect_uri.
+      # Uncomment these for signed requests with the bundled example material.
+      # clientId: "x509_hash:OPpTDyXlg6WRu2-Qn4rpQcA9uVqSrNExCS8kCYUe09A"
+      clientMetadata: {client_name: "Verifier2",logo_uri: "https://images.squarespace-cdn.com/content/v1/609c0ddf94bcc0278a7cbdb4/4d493ccf-c893-4882-925f-fda3256c38f4/Walt.id_Logo_transparent.png"}
+      urlPrefix: "https://{{ .Values.ingress.host }}/verification-session"
+      urlHost: "openid4vp://authorize"
+      # Network VICAL fetch only. Callers are not authenticated by this service.
+      vicalFetchEnabled: true
+      allowPrivateNetworkVical: false
+      # key: {"type":"jwk","jwk":{"kty":"EC","d":"AEb4k1BeTR9xt2NxYZggdzkFLLUkhyyWvyUOq3qSiwA","crv":"P-256","kid":"_nd-T2YRYLSmuKkJZlRI641zrCIJLTpiHeqMwXuvdug","x":"G_TgBc0BkmMipiQ_6gkamIn3mmp7hcTrZuyrLTmknP0","y":"VkRMZdXYXSMff5AJLrnHiN0x5MV6u_8vrAcytGUe4z4"}}
+      # x5c: ["MIIBVzCB/aADAgECAggNKZAvUrtimzAKBggqhkjOPQQDAjAfMR0wGwYDVQQDDBR2ZXJpZmllci5leGFtcGxlLmNvbTAeFw0yNTEwMTQwNjI0MjBaFw0yNjEwMTQwNjI0MjBaMB8xHTAbBgNVBAMMFHZlcmlmaWVyLmV4YW1wbGUuY29tMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEG/TgBc0BkmMipiQ/6gkamIn3mmp7hcTrZuyrLTmknP1WRExl1dhdIx9/kAkuuceI3THkxXq7/y+sBzK0ZR7jPqMjMCEwHwYDVR0RBBgwFoIUdmVyaWZpZXIuZXhhbXBsZS5jb20wCgYIKoZIzj0EAwIDSQAwRgIhAOu0RGM6BjVQUepeLBogw+ZD3MQ9vFppbPIGMPjtn/qdAiEAttfdfyXHfzJ2tr+Pczyckzv3NlM43461cvP96sIzOQA="]
   ingress:
-    ingressClassName: "nginx"
+    ingressClassName: "traefik"
     clusterIssuer: letsencrypt-prod
     tls:
       - hosts:
-          - wallet-dev.test.waltid.cloud
-          - wallet.test.waltid.cloud
-        secretName: web-wallet-tls
+          - verifier2.portal.test.waltid.cloud
+        secretName: verifier2-tls-secret
+    host: verifier2.portal.test.waltid.cloud
+
+portal2:
+  api:
+    containerPort: 3000
+    image:
+      repository: waltid/portal2
+      tag: latest
+      imagePullPolicy: Always
+  env:
+    NUXT_PUBLIC_ISSUER_BASE: "https://issuer2.portal.test.waltid.cloud"
+    NUXT_PUBLIC_VERIFIER_BASE: "https://verifier2.portal.test.waltid.cloud"
+    NUXT_PUBLIC_WALLET_URL: "https://wallet2.test.waltid.cloud"
+  envFromSecrets:
+    - portal2-pid-secret
+    - portal2-enterprise-secret
+  ingress:
+    ingressClassName: "traefik"
+    clusterIssuer: letsencrypt-prod
+    tls:
+      - hosts:
+          - portal2.test.waltid.cloud
+        secretName: portal2-tls-secret
+    host: portal2.test.waltid.cloud
+
+wallet-api2:
+  api:
+    containerPort: 7006
+    image:
+      repository: waltid/wallet-api2
+      tag: latest
+      imagePullPolicy: Always
+  configMountPath: /waltid-wallet-api2/config
+  configFiles:
+    _features.conf: |-
+      enabledFeatures = [
+          auth
+          wallet2-persistence
+      ]
+    auth.conf: |-
+      signingKey = {"type":"jwk","jwk":{"kty":"EC","crv":"P-256","d":"G9s272WjWjiX0KhIc1qaDAQnUqfN5VXlkw3Os5Y9sJk","x":"zVLtcoaSJrUhZptr2BY4TuRs-IAROGeePcWCbKB0PyI","y":"TPKVrmDZdDsDj1kdqQD_sCEqVfjSC4sRcCUTPvAClGs"}}
+      tokenExpiry = "PT24H"
+    wallet2-persistence.conf: |
+      jdbcUrl = "jdbc:sqlite:/waltid-wallet-api2/data/wallet2.db"
+      driverClassName = "org.sqlite.JDBC"
+    wallet-service.conf: |-
+      publicBaseUrl = "https://{{ .Values.ingress.host }}"
+      attestationConfig {
+        attesterUrl = "https://wallet-provider.eudiw.dev/wallet-instance-attestation/jwk"
+        requestBody {
+          jwk = "{{ `{{public_jwk}}` }}"
+        }
+      }
+  persistence:
+    enabled: true
+    mountPath: /waltid-wallet-api2/data/
+    accessMode: ReadWriteOnce
+    storageClass: gp3-retain
+    storageRequest: 1Gi
+  ingress:
+    enabled: false
+    host: wallet2.test.waltid.cloud
+
+wallet2:
+  api:
+    containerPort: 8080
+    image:
+      repository: waltid/wallet-demo-compose-web
+      tag: latest
+      imagePullPolicy: Always
+  env:
+    WALLET_API2_PUBLIC_URL: "https://wallet2.test.waltid.cloud"
+  ingress:
+    ingressClassName: "traefik"
+    clusterIssuer: letsencrypt-prod
+    tls:
+      - hosts:
+          - wallet2.test.waltid.cloud
+        secretName: wallet2-tls-secret
+    host: wallet2.test.waltid.cloud
+    # wallet-api2's own route prefixes. No trailing slash on /wallet: the SPA calls the bare
+    # `GET /wallet` and `POST /wallet` as well as /wallet/<id>/...
+    extraPaths:
+      - path: /wallet
+        service: wallet-api2
+      - path: /auth
+        service: wallet-api2
+      - path: /transaction-data-profiles
+        service: wallet-api2
+      - path: /swagger
+        service: wallet-api2
+      - path: /api.json
+        pathType: ImplementationSpecific
+        service: wallet-api2
+      - path: /livez
+        service: wallet-api2
+      - path: /features
+        service: wallet-api2
+      - path: /debug
+        service: wallet-api2

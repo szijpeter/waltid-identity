@@ -1,43 +1,103 @@
 package id.walt.webdatafetching
 
+import id.walt.webdatafetching.config.RequestConfiguration
+import id.walt.webdatafetching.ssrf.installPrivateNetworkGuard
 import id.walt.webdatafetching.utils.UrlUtils
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.client.*
 import io.ktor.client.call.*
+import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.client.request.*
+import io.ktor.client.request.forms.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
+import io.ktor.http.content.OutgoingContent
+import io.ktor.serialization.kotlinx.json.*
+import io.ktor.utils.io.ByteReadChannel
 
-class WebDataFetcher<T : Any>(id: String) {
+class WebDataFetcher private constructor(
+    private val id: String,
+    defaultConfiguration: WebDataFetchingConfiguration?,
+    clientOverride: HttpClient?,
+) : AutoCloseable {
+
+    constructor(id: String, defaultConfiguration: WebDataFetchingConfiguration? = null) : this(
+        id = id,
+        defaultConfiguration = defaultConfiguration,
+        clientOverride = null,
+    )
+
+    constructor(id: WebDataFetcherId, defaultConfiguration: WebDataFetchingConfiguration? = null) : this(
+        id = id.name,
+        defaultConfiguration = defaultConfiguration
+    )
 
     private val log = KotlinLogging.logger("WebDataFetcher[$id]")
+    val dataFetcherConfiguration = WebDataFetcherManager.getConfigurationForId(id, defaultConfiguration)
 
-    val dataFetcherConfiguration = WebDataFetcherManager.getConfigurationForId(id)
-
-    val httpClient = HttpClient() {
+    val httpClient = clientOverride ?: dataFetcherConfiguration.http.engineCreator().getHttpClient {
         dataFetcherConfiguration.applyConfigurationToHttpClient(this)
+
+        // Every caller-supplied URL this client fetches is a potential SSRF target (issuer metadata,
+        // request_uri, token/credential endpoints, ...). Guard unconditionally, not just when a `url`
+        // allowlist happens to be configured for this fetcher id.
+        installPrivateNetworkGuard()
+
+        install(ContentNegotiation) {
+            json()
+        }
     }
 
-    val cache = dataFetcherConfiguration.cache?.buildCache<T>()
+    companion object {
+        /**
+         * Build a [WebDataFetcher] backed by a caller-provided [HttpClient] instead of one created
+         * from the configured engine. Use this only when you need engine-specific configuration the
+         * [WebDataFetchingConfiguration] cannot express (e.g. a custom TLS trust manager in tests).
+         * The caller is responsible for content negotiation and the engine's cache policy.
+         * Clients carrying sensitive wallet data must disable automatic response caching;
+         * on Darwin, configure the session with `URLCache = null`.
+         */
+        fun wrapping(
+            client: HttpClient,
+            id: String,
+            defaultConfiguration: WebDataFetchingConfiguration? = null,
+        ): WebDataFetcher = WebDataFetcher(id = id, defaultConfiguration = defaultConfiguration, clientOverride = client)
+    }
 
-    suspend inline fun <reified Res : T> fetch(url: String): T = fetch<Res>(UrlUtils.parseUrl(url))
+    val cache = dataFetcherConfiguration.cache?.buildCache<WebDataFetchingResult<*>>()
 
-    suspend inline fun <reified Res : T> fetch(url: Url): T {
-        val cacheId = url.toString()
+    /**
+     * Fetch data from a remote URL
+     */
+    suspend inline fun <reified Res : Any> fetch(urlString: String): WebDataFetchingResult<Res> = fetch<Res>(UrlUtils.parseUrl(urlString))
 
-        dataFetcherConfiguration.url?.requireUrlAllowed(cacheId)
+    /**
+     * Fetch data from a remote URL
+     */
+    suspend inline fun <reified Res : Any> fetch(
+        url: Url,
+        useCache: Boolean = true,
+        customRequestConfig: RequestConfiguration? = null,
+        customRequest: HttpRequestBuilder.() -> Unit = {}
+    ): WebDataFetchingResult<Res> {
+        val cacheId = if (useCache) "${customRequestConfig?.getCacheId()}#${url}#${Res::class.simpleName}" else ""
 
-        val cachedValue = cache?.get(cacheId)
+        dataFetcherConfiguration.url?.requireUrlAllowed(url.toString())
+
+        val cachedValue = if (useCache) cache?.get(cacheId) else null
 
         if (cachedValue != null) {
-            return cachedValue
+            @Suppress("UNCHECKED_CAST")
+            return cachedValue as WebDataFetchingResult<Res>
         }
 
-        val requestConfig = dataFetcherConfiguration.request
+        val defaultRequestConfig = dataFetcherConfiguration.request
 
         val httpResponseResult = runCatching {
             httpClient.request(url) {
-                requestConfig?.applyConfiguration(this)
+                defaultRequestConfig?.applyConfiguration(this)
+                customRequestConfig?.applyConfiguration(this)
+                customRequest(this)
             }
         }
 
@@ -45,15 +105,29 @@ class WebDataFetcher<T : Any>(id: String) {
             throw DataFetchingException("Could not send request to: $url (${ex.message ?: "unknown error"})", ex)
         }
 
-        val parsedResponse: T = if (httpResponse.contentType()?.match(ContentType.Text.Plain) == true) {
+        if (dataFetcherConfiguration.request?.expectSuccess == true) {
+            if (!httpResponse.status.isSuccess()) {
+                // TODO: More detailed error message
+                throw DataFetchingException("Response to http request was not successful, but success was expected", null)
+            }
+        }
+
+        val parsedResponse: Res = if (httpResponse.contentType()?.match(ContentType.Text.Plain) == true) {
             val body = httpResponse.bodyAsText()
-            runCatching {
-                dataFetcherConfiguration.decoding.json.decodeFromString<Res>(body)
-            }.getOrElse { ex ->
-                throw DataFetchingException(
-                    "Server answered request with non-/invalid JSON: $body (to request to $url)",
-                    cause = ex
-                )
+            if (Res::class == String::class) {
+                @Suppress("UNCHECKED_CAST")
+                body as Res
+            } else {
+                runCatching {
+                    dataFetcherConfiguration.decoding.json.decodeFromString<Res>(body)
+                }.getOrElse { ex ->
+                    throw DataFetchingException(
+                        // The body is not included: the URL is often caller-supplied, and this message can reach
+                        // client-facing errors and logs.
+                        "Server answered request with non-/invalid JSON (to request to $url)",
+                        cause = ex,
+                    )
+                }
             }
         } else {
             runCatching {
@@ -61,9 +135,103 @@ class WebDataFetcher<T : Any>(id: String) {
             }.getOrElse { ex -> throw DataFetchingException("Failed to deserialize response from: $url", ex) }
         }
 
-        cache?.put(cacheId, parsedResponse)
+        val result = WebDataFetchingResult(
+            body = parsedResponse,
+            success = httpResponse.status.isSuccess(),
+            status = httpResponse.status.value
+        )
 
-        return parsedResponse
+        if (useCache) {
+            cache?.put(cacheId, result.copy(cached = true))
+        }
+
+        return result
     }
 
+    /**
+     * Raw fetching: Does not use certain WebDataFetcher features
+     * Does not use:
+     * - Caching
+     * - Response deserialization
+     */
+    suspend inline fun rawFetch(url: Url, customRequest: HttpRequestBuilder.() -> Unit = {}): HttpResponse {
+        dataFetcherConfiguration.url?.requireUrlAllowed(url.toString())
+        val requestConfig = dataFetcherConfiguration.request
+
+        val httpResponse = httpClient.request(url) {
+            requestConfig?.applyConfiguration(this)
+            customRequest(this)
+        }
+
+        if (dataFetcherConfiguration.request?.expectSuccess == true) {
+            if (!httpResponse.status.isSuccess()) {
+                // TODO: More detailed error message
+                throw DataFetchingException("Response to http request was not successful, but success was expected", null)
+            }
+        }
+
+        return httpResponse
+    }
+
+    suspend inline fun rawFetch(urlString: String): HttpResponse = rawFetch(UrlUtils.parseUrl(urlString))
+
+    suspend inline fun rawFetch(urlString: String, customRequest: HttpRequestBuilder.() -> Unit): HttpResponse =
+        rawFetch(UrlUtils.parseUrl(urlString), customRequest)
+
+    /**
+     * Send data to a remote URL
+     */
+    suspend inline fun <reified Req : Any, reified Res : Any> send(url: Url, req: Req, customRequestConfig: RequestConfiguration? = null) = fetch<Res>(url, useCache = false, customRequestConfig = customRequestConfig) {
+        if (dataFetcherConfiguration.request?.method == null) {
+            method = HttpMethod.Post
+        }
+
+        if (req !is String) {
+            header(HttpHeaders.ContentType, ContentType.Application.Json)
+        }
+        setBody(req)
+    }
+
+    /**
+     * Send data to a remote URL
+     */
+    suspend inline fun <reified Req : Any, reified Res : Any> send(urlString: String, req: Req, customRequestConfig: RequestConfiguration? = null) =
+        send<Req, Res>(UrlUtils.parseUrl(urlString), req, customRequestConfig)
+
+    suspend fun sendForm(url: String, parameters: Parameters, customRequest: HttpRequestBuilder.() -> Unit = {}): HttpResponse {
+        dataFetcherConfiguration.url?.requireUrlAllowed(url)
+        val requestConfig = dataFetcherConfiguration.request
+
+        val httpResponse = httpClient.request(url) {
+            method = HttpMethod.Post
+            val form = FormDataContent(parameters)
+            setBody(if (id == WebDataFetcherId.OPENID4VP_WALLET_POST_TOKEN.name) WalletResponseBody(form) else form)
+            requestConfig?.applyConfiguration(this)
+            customRequest(this)
+        }
+
+        if (dataFetcherConfiguration.request?.expectSuccess == true) {
+            if (!httpResponse.status.isSuccess()) {
+                // TODO: More detailed error message
+                throw DataFetchingException("Response to http request was not successful, but success was expected", null)
+            }
+        }
+
+        return httpResponse
+    }
+
+    override fun close() {
+        httpClient.close()
+    }
+
+}
+
+// Ktor maps channel bodies to one-shot requests in OkHttp. A byte-array form can be replayed
+// on a 503 with Retry-After: 0 even when Ktor's retry plugin is absent.
+private class WalletResponseBody(form: FormDataContent) : OutgoingContent.ReadChannelContent() {
+    override val contentType = form.contentType
+    override val contentLength = form.contentLength
+    private val content = ByteReadChannel(form.bytes())
+
+    override fun readFrom() = content
 }

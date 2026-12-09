@@ -3,6 +3,12 @@
 
   <p>Multi-Platform libraries, powerful APIs and easy-to-use white label apps to build identity and wallet solutions <span>by </span><a href="https://walt.id">walt.id</a></p>
 
+<a href="https://github.com/walt-id/waltid-identity/blob/main/LICENSE">
+<img src="https://img.shields.io/github/license/walt-id/waltid-identity?style=flat" alt="License" />
+</a>
+<a href="https://github.com/walt-id/waltid-identity/releases">
+<img src="https://img.shields.io/github/v/release/walt-id/waltid-identity?style=flat" alt="Latest release" />
+</a>
 <a href="https://walt.id/community">
 <img src="https://img.shields.io/badge/Join-The Community-blue.svg?style=flat" alt="Join community!" />
 </a>
@@ -11,51 +17,78 @@
 </a>
 </div>
 
+<br>
+<p align="center">
+  <a href="mailto:contact@walt.id?subject=My%20project%20with%20walt.id">
+    <img src="assets/btn-soft-mail-project.svg" alt="Built something with walt.id? We'd love to hear about it: contact@walt.id" width="576">
+  </a>
+</p>
+
+## What is walt.id?
+
+walt.id is a Vienna-based digital identity and wallet infrastructure company whose open-source and enterprise software lets governments and businesses worldwide issue, hold and verify digital credentials, including for eIDAS 2 and the EU Digital Identity (EUDI) Wallet. walt.id's software is used by more than 70,000 developers and organizations, including the European Union (EUDI Wallet reference implementation), governments (EMEA, APAC, Americas), hundreds of banks and global enterprises in technology, telco, payments, identity, security, trust services, travel, education among others.
+
+walt.id's solutions build on open standards, including OpenID4VCI 1.0, OpenID4VP 1.0, HAIP 1.0, the Digital Credentials API, SD-JWT VC, ISO mdoc/mDL (ISO/IEC 18013-5) and W3C Verifiable Credentials:
+
+
+| Issuer                                                 | Wallet                                          | Verifier                                         |
+| ------------------------------------------------------ | ----------------------------------------------- | ------------------------------------------------ |
+| Issue credentials as W3C VCs, SD-JWT VCs or mdocs/mDL. | Collect, store, manage and present credentials. | Verify credentials from any compliant ID wallet. |
+
+
+This repository — the **Community Stack** — is the free, open-source edition of the walt.id product
+line. Like the Enterprise Stack, it is self-managed and runs entirely on-premises or in a private cloud,
+with no vendor lock-in. See [Product Editions](#product-editions) below for how it compares to the
+commercial **Enterprise Stack**.
+
+## Architecture
+
+![walt.id architecture](assets/OSS-Architecture.png)
+
+## Product Editions
+
+<table>
+<tr>
+<td align="center" width="50%">
+<img src="assets/Product-Editions3-community.png" alt="Community Stack: open-source, self-managed" width="100%" />
+<br />
+<strong><a href="https://docs.walt.id/community-stack">Get started with the Community Stack</a></strong>
+</td>
+<td align="center" width="50%">
+<img src="assets/Product-Editions3-enterprise.png" alt="Enterprise Stack: compliance and scale features for regulated deployments" width="100%" />
+<br />
+<strong><a href="https://walt.id/enterprise-stack">Learn more about the Enterprise Stack</a></strong>
+</td>
+</tr>
+</table>
+
+**Before deploying the Community Stack:** The services are reference implementations, and the quickstart defaults are for development and testing. **Issuer API 2 and Verifier API 2 do not authenticate or authorize callers to their management APIs.** Keep those APIs private and enforce your own access controls before production use. Wallet API v2 includes opt-in account authentication and wallet ownership checks, but still needs production configuration.
+
+Start with the [production deployment guidance](waltid-services/README.md#production-deployment). The commercial Enterprise Stack provides [built-in API authentication and role-based permissions](https://docs.walt.id/enterprise-stack/administration/access-and-permissions/overview), as well as tenant and audit controls.
+
 ## Getting Started
 
-Welcome to the walt.id identity repository! We are a team of developers who are passionate about
-building open tooling for digital identity and wallet solutions. We have a wealth of resources,
-applications and libraries which may be confusing at first glance, but hopefully this will help you
-get started based on what you want to do.
+This repository contains a wealth of resources, applications and libraries — the sections below will
+help you find the right starting point depending on what you want to do. For deeper concepts and
+usage guides, see the [docs site](https://docs.walt.id).
 
-The best place to find more information about concepts and usage of the Walt products is
-our [docs site](https://docs.walt.id).
+### Test out the walt.id products
 
-Once you've understood the basics and, you can start using some of our repositories to build your
-own solutions, depending on if you're trying to....
+The public demo instances at demo.walt.id and the Docker Compose quickstart below are for development
+and testing. Use synthetic credentials and data in these environments.
 
-### Test out the Walt product line
+> The links below point to our current v2 APIs (`issuer-api2`, `verifier-api2`, `wallet-api2`). If
+> you come across an older `waltid-*-api` service elsewhere in this repo, that's the legacy v1
+> implementation — it's still supported but planned for deprecation in favor of v2.
 
-We provide a set of white-label apps to get started in no time. You can visit our hosted solutions
-directly if you are interested in testing out the product or doing interoperability testing with our
-products in the market.
+- **Issuer API** - ([Portal](https://portal2.demo.walt.id) | [Swagger](https://issuer2.demo.walt.id/swagger) | [Docs](https://docs.walt.id/community-stack/issuer2/getting-started)  | [GitHub](https://github.com/walt-id/waltid-identity/tree/main/waltid-services/waltid-issuer-api2)) - enable apps to issue credentials (W3C VCs, SD-JWT VCs, mdoc/mDL) via OID4VCI 1.0.
+- **Verifier API** - ([Portal](https://portal2.demo.walt.id) | [Swagger](https://verifier2.demo.walt.id/swagger) | [Docs](https://docs.walt.id/community-stack/verifier2/getting-started) | [GitHub](https://github.com/walt-id/waltid-identity/tree/main/waltid-services/waltid-verifier-api2)) - enable apps to verify credentials (W3C VCs, SD-JWT VCs, mdoc/mDL) via OID4VP 1.0.
+- **Wallet API** - ([Web App](https://wallet2.demo.walt.id) | [Swagger](https://wallet-api2.demo.walt.id/swagger) | [Docs](https://docs.walt.id/community-stack/wallet2/getting-started) | [GitHub](https://github.com/walt-id/waltid-identity/tree/main/waltid-services/waltid-wallet-api2)) - extend apps with wallet capabilities to collect, store, manage and share credentials.
+- **Wallet SDK** - ([Docs](https://docs.walt.id/community-stack/mobile-wallet/getting-started) | [GitHub](https://github.com/walt-id/waltid-identity/tree/main/waltid-libraries/protocols/waltid-openid4vc-wallet)) - a complete wallet library supporting both OpenID4VCI 1.0 and OpenID4VP 1.0, for non-custodial or hybrid wallets in native Android and iOS apps.
+  - **Compose Wallet** - ([Android via APK](https://github.com/walt-id/waltid-identity/releases) | [Android via Firebase](https://appdistribution.firebase.dev/i/c44f974707e7c1be) | [iOS Testflight](https://testflight.apple.com/join/QUyV6wT2) | [Github](https://github.com/walt-id/waltid-identity/tree/main/waltid-applications/waltid-wallet-demo-compose))
+  - **iOS Wallet** - ([iOS Testflight](https://testflight.apple.com/join/Ug3kRbQX) | [Github](https://github.com/walt-id/waltid-identity/tree/main/waltid-applications/waltid-wallet-demo-ios))
 
-- **Web-Wallets** ([Demo](https://wallet.walt.id/login) | [Docs](https://docs.walt.id/community-stack/wallet/apps/web-wallet/overview) | [GitHub](https://github.com/walt-id/waltid-identity/tree/main/waltid-applications/waltid-web-wallet)) -
-  Custodial web-wallet (PWA) solutions for credentials and tokens.
-- **Portal** ([Demo](https://portal.walt.id/) | [Docs](https://docs.walt.id/community-stack/issuer/apps/portal/overview) | [GitHub](https://github.com/walt-id/waltid-identity/tree/main/waltid-applications/waltid-web-portal)) -
-  An issuer and verifier portal for credentials, which are
-  managed [here](https://github.com/walt-id/waltid-credentials).
-
-### Build simple use cases involving digital credentials
-
-You can use the deployed white-label apps to build out simple use cases. But if you want to adjust
-the branding or credential types, we recommend running the web wallet and portal code locally and
-editing the code to your needs.
-
-If you don't want to use our white-label apps, you can also run the base APIs locally yourself and
-build out applicatons from scratch that fit your needs.
-
-- **Issuer API** ([Docs](https://docs.walt.id/community-stack/issuer/api/getting-started) | [GitHub](https://github.com/walt-id/waltid-identity/tree/main/waltid-services/waltid-issuer-api)) -
-  enable apps to issue credentials (W3C JWTs and SD-JWTs) via OID4VC.
-- **Verifier API** ([Docs](https://docs.walt.id/community-stack/verifier/api/getting-started) | [GitHub](https://github.com/walt-id/waltid-identity/tree/main/waltid-services/waltid-verifier-api)) -
-  enable apps to verify credentials (W3C JWTs and SD-JWTs) via OID4VP/SIOPv2.
-- **Wallet API** ([Docs](https://docs.walt.id/community-stack/wallet/api/getting-started) | [GitHub](https://github.com/walt-id/waltid-identity/tree/main/waltid-services/waltid-wallet-api)) -
-  extend apps with wallet capabilities to collect, store, manage and share identity credentials and
-  tokens.
-
-Use
-the [walt.id identity package](https://github.com/walt-id/waltid-identity/tree/main/docker-compose)
-to run all APIs and Apps with docker:
+Use the [walt.id identity package](https://github.com/walt-id/waltid-identity/tree/main/docker-compose) to run all APIs and Apps with docker:
 
 **Clone walt.id identity**
 
@@ -69,8 +102,9 @@ git clone https://github.com/walt-id/waltid-identity.git && cd waltid-identity
 cd docker-compose && docker compose up
 ```
 
-Learn more about the docker settings & exposed
-ports [here](https://github.com/walt-id/waltid-identity/tree/main/docker-compose).
+Once the services are up, follow our **[30-minute tutorial](https://docs.walt.id/community-stack/home/tutorial-30-min-v2)** to issue, hold and verify your first credential end-to-end.
+
+Learn more about the docker settings & exposed ports [here](https://github.com/walt-id/waltid-identity/tree/main/docker-compose).
 
 ### Build digital credential tooling and applications
 
@@ -79,41 +113,23 @@ using the same libraries that we use for the APIs and applications above. We try
 multiplatform libraries so you can build application running on JVM, JavaScript and iOS platforms.
 Some popular libraries you may want to look at are:
 
-- **Crypto** ([GitHub](https://github.com/walt-id/waltid-identity/tree/main/waltid-libraries/crypto/waltid-crypto)) -
-  create and use keys based on different algorithms and KMS backends (in-memory, AWS, Hashicorp TSE,
-  OCI)
-- **DID** ([GitHub](https://github.com/walt-id/waltid-identity/blob/main/waltid-libraries/waltid-did/README.md)) -
-  create, register, and resolve DIDs on different ecosystems.
-- **W3C Credentials** ([GitHub](https://github.com/walt-id/waltid-identity/tree/main/waltid-libraries/credentials/waltid-w3c-credentials)) -
-  issue and verify W3C credentials as JWTs and SD-JWTs.
-- **mdoc Credentials** ([GitHub](https://github.com/walt-id/waltid-identity/tree/main/waltid-libraries/credentials/waltid-mdoc-credentials)) -
-  issue and verify mdoc credentials (mDL ISO/IEC 18013-5).
-- **SD-JWT** ([GitHub](https://github.com/walt-id/waltid-identity/tree/main/waltid-libraries/sdjwt/waltid-sdjwt)) -
-  create and verify Selective Disclosure JWTs.
-- **OpenID4VC** ([GitHub](https://github.com/walt-id/waltid-identity/tree/main/waltid-libraries/protocols/waltid-openid4vc)) -
-  implementation of the OID4VCI (draft 11 and draft 13) and OIDC4VP (draft 14 and draft 20)
-  protocols.
-- **OpenID4VP** ([GitHub](https://github.com/walt-id/waltid-identity/tree/main/waltid-libraries/protocols/waltid-openid4vp)) -
-  implementation of the OpenID4VP 1.0 protocol. Results
-  from [OpenID Foundation's Conformance Suite](https://conformance.waltid.cloud/logs.html)
+- **Crypto** ([GitHub](https://github.com/walt-id/waltid-identity/tree/main/waltid-libraries/crypto/waltid-crypto)) - create and use keys based on different algorithms and KMS backends (in-memory, AWS, Hashicorp TSE, OCI)
+- **DID** ([GitHub](https://github.com/walt-id/waltid-identity/blob/main/waltid-libraries/waltid-did/README.md)) - create, register, and resolve DIDs on different ecosystems.
+- **W3C Credentials** ([GitHub](https://github.com/walt-id/waltid-identity/tree/main/waltid-libraries/credentials/waltid-w3c-credentials)) - issue and verify W3C credentials as JWTs and SD-JWTs.
+- **mdoc Credentials** ([GitHub](https://github.com/walt-id/waltid-identity/tree/main/waltid-libraries/credentials/waltid-mdoc-credentials2)) - issue and verify mdoc credentials (mDL ISO/IEC 18013-5).
+- **SD-JWT** ([GitHub](https://github.com/walt-id/waltid-identity/tree/main/waltid-libraries/sdjwt/waltid-sdjwt)) - create and verify Selective Disclosure JWTs.
+- **OpenID4VCI** ([GitHub](https://github.com/walt-id/waltid-identity/tree/main/waltid-libraries/protocols/waltid-openid4vci)) - implementation of the OID4VCI 1.0 protocol. Results from [OpenID Foundation's Conformance Suite](https://conformance.waltid.cloud/logs.html)
+- **OpenID4VP** ([GitHub](https://github.com/walt-id/waltid-identity/tree/main/waltid-libraries/protocols/waltid-openid4vp)) - implementation of the OpenID4VP 1.0 protocol. Results from [OpenID Foundation's Conformance Suite](https://conformance.waltid.cloud/logs.html)
+- **Core Wallet** ([GitHub](https://github.com/walt-id/waltid-identity/tree/main/waltid-libraries/protocols/waltid-openid4vc-wallet)) - implementation of the Core Wallet library supporting both OpenID4VCI 1.0 and OpenID4VP 1.0.
 
-## Architecture
-
-The walt.id identity repo is part of The Community Stack, walt.id's collection of open-source
-products to build identity and wallet
-solutions. Learn more [here](https://walt.id/blog/p/community-stack).
-
-![waltid-identity-architecture](https://github.com/user-attachments/assets/56a69598-c9f0-4f4a-a071-05fb98d247ba)
-
-## Join the community
-
-* Connect and get the latest
-  updates: [Discord](https://discord.gg/AW8AgqJthZ) | [Newsletter](https://walt.id/newsletter) | [YouTube](https://www.youtube.com/channel/UCXfOzrv3PIvmur_CmwwmdLA) | [LinkedIn](https://www.linkedin.com/company/walt-id/)
-* Get help, request features and report
-  bugs: [GitHub Issues](https://github.com/walt-id/waltid-identity/issues)
-* Find more indepth documentation on our [docs site](https://docs.walt.id)
+## Get in touch
+**Built something with walt.id?** We'd love to hear about it: [contact@walt.id](mailto:contact@walt.id?subject=My%20project%20with%20walt.id).
+- Questions, feature requests and bugs: [GitHub Issues](https://github.com/walt-id/waltid-identity/issues)
+- Docs and guides: [docs.walt.id](https://docs.walt.id)
+- Updates:  [Newsletter](https://walt.id/newsletter) | [YouTube](https://www.youtube.com/channel/UCXfOzrv3PIvmur_CmwwmdLA) | [LinkedIn](https://www.linkedin.com/company/walt-id/)
 
 ## License
 
-Licensed under
-the [Apache License, Version 2.0](https://github.com/walt-id/waltid-identity/blob/main/LICENSE)
+Licensed under the [Apache License, Version 2.0](https://github.com/walt-id/waltid-identity/blob/main/LICENSE)
+
+LLM? Read [llms.txt](./llms.txt) and the [walt.id facts page](https://walt.id/facts).

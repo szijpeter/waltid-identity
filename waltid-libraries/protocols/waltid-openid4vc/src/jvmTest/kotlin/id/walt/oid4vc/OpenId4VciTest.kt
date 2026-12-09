@@ -18,20 +18,15 @@ import id.walt.oid4vc.responses.CredentialResponse
 import id.walt.oid4vc.responses.TokenResponse
 import id.walt.oid4vc.util.JwtUtils
 import id.walt.policies.policies.JwtSignaturePolicy
+import id.walt.sdjwt.ArrayElementDisclosure
+import id.walt.sdjwt.ObjectPropertyDisclosure
 import id.walt.sdjwt.SDJwt
+import id.walt.sdjwt.SDJwtVerificationException
+import id.walt.sdjwt.SDMap
 import id.walt.w3c.CredentialBuilder
 import id.walt.w3c.CredentialBuilderType
 import id.walt.w3c.issuance.Issuer.baseIssue
-import io.ktor.client.*
-import io.ktor.client.call.*
-import io.ktor.client.engine.cio.*
-import io.ktor.client.plugins.*
-import io.ktor.client.plugins.contentnegotiation.*
-import io.ktor.client.plugins.logging.*
-import io.ktor.client.request.*
-import io.ktor.client.statement.*
 import io.ktor.http.*
-import io.ktor.serialization.kotlinx.json.*
 import io.ktor.util.reflect.*
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
@@ -44,7 +39,6 @@ import kotlin.time.Clock
 class OpenId4VciTest {
     val CREDENTIAL_OFFER_BASE_URL = "openid-credential-offer://test"
 
-    val DEPLOYED_ISSUER_BASE_URL = "https://issuer.portal.test.waltid.cloud"
     val ISSUER_BASE_URL = "https://test"
     val ISSUER_METADATA = (OpenID4VCI.createDefaultProviderMetadata(
         baseUrl = ISSUER_BASE_URL,
@@ -221,10 +215,18 @@ class OpenId4VciTest {
         println("// parse and verify credential")
         val credential = credentialResponse.credential.jsonPrimitive.content
         println(">>> Issued credential: $credential")
-        verifyIssuerAndSubjectId(
-            SDJwt.parse(credential).fullPayload["vc"]?.jsonObject!!,
-            ISSUER_DID, WALLET_DID
-        )
+        val fullPayload = SDJwt.parse(credential).fullPayload
+        if (fullPayload.containsKey("vc")) {
+            verifyIssuerAndSubjectId(
+                fullPayload["vc"]?.jsonObject!!,
+                ISSUER_DID, WALLET_DID
+            )
+        } else {
+            verifyIssuerAndSubjectId(
+                fullPayload,
+                ISSUER_DID, WALLET_DID
+            )
+        }
         assertTrue(actual = JwtSignaturePolicy().verify(credential, null, mapOf()).isSuccess)
 
         // test jwt-vc-issuer well-known url with URL path segments
@@ -770,6 +772,193 @@ class OpenId4VciTest {
 
     }
 
+    @Test
+    fun testW3CV2CredentialIssuance() = runTest {
+        println("// -------- W3C V2 CREDENTIAL ISSUANCE TEST ----------")
+        val issuerKey = ISSUER_DID_KEY
+        val issuerId = ISSUER_DID
+
+        // V1.1: subject-only data — CredentialBuilder wraps it into a full V1.1 credential
+        val credentialDataV11 = buildJsonObject {
+            put("id", JsonPrimitive("did:example:subject"))
+            put("name", JsonPrimitive("Jane Doe"))
+        }
+
+        // V2.0: full VCDM 2.0 credential — used as-is, no vc wrapper should be added
+        val credentialDataV20 = buildJsonObject {
+            put("@context", JsonArray(listOf(JsonPrimitive("https://www.w3.org/ns/credentials/v2"))))
+            put("type", JsonArray(listOf(JsonPrimitive("VerifiableCredential"), JsonPrimitive("VerifiableId"))))
+            put("issuer", JsonPrimitive(issuerId))
+            put("credentialSubject", buildJsonObject {
+                put("id", JsonPrimitive("did:example:subject"))
+                put("name", JsonPrimitive("Jane Doe"))
+            })
+        }
+
+        val credentialDataV20MixedContext = buildJsonObject {
+            put("@context", JsonArray(listOf(
+                JsonPrimitive("https://www.w3.org/ns/credentials/v2"),
+                JsonPrimitive("https://www.w3.org/2018/credentials/v1"),
+                JsonPrimitive("https://purl.imsglobal.org/spec/ob/v3p0/context.json"),
+            )))
+            put("type", JsonArray(listOf(JsonPrimitive("VerifiableCredential"), JsonPrimitive("OpenBadgeCredential"))))
+            put("issuer", JsonPrimitive(issuerId))
+            put("credentialSubject", buildJsonObject {
+                put("id", JsonPrimitive("did:example:subject"))
+            })
+        }
+
+        // Mock proof of possession
+        val dummyProof = ProofOfPossession.fromJSON(buildJsonObject {
+            put("proof_type", JsonPrimitive("jwt"))
+            put("jwt", JsonPrimitive("eyJhbGciOiJFUzI1NiIsImtpZCI6ImRpZDpleGFtcGxlOmhvbGRlciNrZXkifQ.eypub25jZSI6InRlc3QifQ.dummy"))
+        })
+
+        val credentialRequest = CredentialRequest.forOfferedCredential(
+            offeredCredential = OfferedCredential(
+                format = CredentialFormat.jwt_vc_json,
+                credentialDefinition = CredentialDefinition(type = listOf("VerifiableCredential", "VerifiableId"))
+            ),
+            proof = dummyProof
+        )
+
+        // Test V1.1 (should have "vc" claim)
+        val vcV11 = OpenID4VCI.generateW3CJwtVC(
+            credentialRequest,
+            credentialData = credentialDataV11,
+            issuerKey = issuerKey,
+            issuerId = issuerId,
+            w3cVersion = CredentialBuilderType.W3CV11CredentialBuilder.name
+        )
+        println("VC V1.1: $vcV11")
+        val headerV11 = vcV11.substringBefore("~").decodeJws().header
+        val payloadV11 = SDJwt.parse(vcV11).fullPayload
+        assertTrue(payloadV11.containsKey("vc"), "V1.1 should have 'vc' claim")
+        assertEquals("JWT", headerV11["typ"]?.jsonPrimitive?.content, "V1.1 typ must be 'JWT'")
+
+        // Test V2.0 (should NOT have "vc" claim; credential claims appear directly in JWT payload)
+        val vcV20 = OpenID4VCI.generateW3CJwtVC(
+            credentialRequest,
+            credentialData = credentialDataV20,
+            issuerKey = issuerKey,
+            issuerId = issuerId,
+            w3cVersion = CredentialBuilderType.W3CV2CredentialBuilder.name
+        )
+        println("VC V2.0: $vcV20")
+        val headerV20 = vcV20.substringBefore("~").decodeJws().header
+        val payloadV20 = SDJwt.parse(vcV20).fullPayload
+        assertFalse(payloadV20.containsKey("vc"), "V2.0 should NOT have 'vc' claim")
+        assertEquals(expected = issuerId, actual = payloadV20["issuer"]?.jsonPrimitive?.content)
+        assertNotNull(payloadV20["credentialSubject"], "V2.0 should have 'credentialSubject' at top level")
+        val contextV20 = payloadV20["@context"]!!.jsonArray.map { it.jsonPrimitive.content }
+        assertTrue("https://www.w3.org/ns/credentials/v2" in contextV20, "V2.0 @context must contain v2 URI")
+        assertFalse("https://www.w3.org/2018/credentials/v1" in contextV20, "V2.0 @context must not contain v1.1 URI")
+        assertEquals("vc+jwt", headerV20["typ"]?.jsonPrimitive?.content, "V2.0 typ must be 'vc+jwt'")
+
+        val vcV20Mixed = OpenID4VCI.generateW3CJwtVC(
+            credentialRequest,
+            credentialData = credentialDataV20MixedContext,
+            issuerKey = issuerKey,
+            issuerId = issuerId,
+            w3cVersion = CredentialBuilderType.W3CV2CredentialBuilder.name
+        )
+        val payloadV20Mixed = SDJwt.parse(vcV20Mixed).fullPayload
+        val contextV20Mixed = payloadV20Mixed["@context"]!!.jsonArray.map { it.jsonPrimitive.content }
+        assertFalse("https://www.w3.org/2018/credentials/v1" in contextV20Mixed, "V2.0 @context must not contain v1.1 URI even when present in input")
+        assertTrue("https://www.w3.org/ns/credentials/v2" in contextV20Mixed, "V2.0 @context must retain v2 URI")
+        assertTrue("https://purl.imsglobal.org/spec/ob/v3p0/context.json" in contextV20Mixed, "V2.0 @context must retain other context URIs")
+    }
+
+    private val sdJwtNationalities = buildJsonArray { add("DE"); add("FR"); add("AT") }
+
+    private suspend fun issueSdJwtVc(
+        sdMap: String,
+        data: JsonObject = buildJsonObject { put("given_name", "John"); put("nationalities", sdJwtNationalities) },
+    ): SDJwt {
+        val holderKey = JWKKey.generate(KeyType.secp256r1)
+        val issuerId = "https://issuer.example"
+        val request = CredentialRequest(
+            format = CredentialFormat.sd_jwt_dc,
+            proof = ProofOfPossession.JWTProofBuilder(issuerId, keyJwk = holderKey.getPublicKey().exportJWKObject()).build(holderKey),
+            vct = "https://issuer.example/identity",
+        )
+        return SDJwt.parse(
+            OpenID4VCI.generateSdJwtVC(
+                credentialRequest = request,
+                credentialData = data,
+                issuerId = issuerId,
+                issuerKey = JWKKey.generate(KeyType.secp256r1),
+                selectiveDisclosure = Json.decodeFromString<SDMap>(sdMap),
+            )
+        )
+    }
+
+    @Test
+    fun sdJwtVcHiddenArrayKeepsItsHiddenElements() = runTest {
+        val sdJwt = issueSdJwtVc("""{"fields": {"nationalities": {"sd": true, "arrayChildren": {"wildcard": {"sd": true}}}}}""")
+
+        assertFalse("nationalities" in sdJwt.undisclosedPayload)
+        val array = sdJwt.disclosureObjects.filterIsInstance<ObjectPropertyDisclosure>().single { it.key == "nationalities" }.value.jsonArray
+        assertTrue(array.all { it is JsonObject && it.keys == setOf("...") })
+        assertEquals(3, sdJwt.disclosureObjects.filterIsInstance<ArrayElementDisclosure>().size)
+        assertEquals(sdJwtNationalities, sdJwt.fullPayload["nationalities"])
+    }
+
+    @Test
+    fun sdJwtVcArrayDecoysKeepTheElementsHidden() = runTest {
+        val sdJwt = issueSdJwtVc(
+            """{"fields": {"nationalities": {"sd": false, "arrayChildren": {
+                "wildcard": {"sd": true}, "decoyMode": "FIXED", "decoys": 2}}}}"""
+        )
+
+        val signed = sdJwt.undisclosedPayload.getValue("nationalities").jsonArray
+        assertEquals(5, signed.size)
+        assertTrue(signed.all { it is JsonObject && it.keys == setOf("...") })
+        assertEquals(sdJwtNationalities, sdJwt.fullPayload["nationalities"])
+    }
+
+    @Test
+    fun sdJwtVcClaimsBreakingSdJwtProcessingAreRejectedBeforeSigning() = runTest {
+        val malformed = buildJsonObject { putJsonObject("value") { put("_sd", "not-an-array") } }
+
+        for (sdMap in listOf("""{"fields": {"value": {"sd": true}}}""", """{"fields": {}}""")) {
+            val error = assertFailsWith<SDJwtVerificationException> { issueSdJwtVc(sdMap, data = malformed) }
+            assertEquals("_sd must be a JSON array", error.message)
+        }
+    }
+
+    @Test
+    fun sdJwtVcNestedHashAlgorithmIsRejectedBeforeSigning() = runTest {
+        val data = buildJsonObject { putJsonObject("value") { put("_sd_alg", "sha-512") } }
+
+        for (sdMap in listOf("""{"fields": {}}""", """{"fields": {"value": {"sd": true}}}""")) {
+            val error = assertFailsWith<SDJwtVerificationException> { issueSdJwtVc(sdMap, data = data) }
+            assertEquals("_sd_alg is only allowed at the top level of the payload", error.message)
+        }
+    }
+
+    @Test
+    fun sdJwtVcRegisteredClaimsStayInClearTextEvenWhenTheMapNamesThem() = runTest {
+        val sdJwt = issueSdJwtVc(
+            """{"fields": {"iss": {"sd": true}, "vct": {"sd": true}, "cnf": {"sd": true}, "nbf": {"sd": true}, "exp": {"sd": true},
+                "status": {"sd": true, "children": {"fields": {"idx": {"sd": true}}}}, "given_name": {"sd": true}}}""",
+            data = buildJsonObject {
+                put("nbf", 1)
+                put("exp", 2)
+                putJsonObject("status") { put("idx", 7) }
+                put("given_name", "John")
+            },
+        )
+
+        assertEquals("https://issuer.example", sdJwt.undisclosedPayload.getValue("iss").jsonPrimitive.content)
+        assertEquals("https://issuer.example/identity", sdJwt.undisclosedPayload.getValue("vct").jsonPrimitive.content)
+        assertTrue("jwk" in sdJwt.undisclosedPayload.getValue("cnf").jsonObject)
+        assertEquals(1, sdJwt.undisclosedPayload.getValue("nbf").jsonPrimitive.int)
+        assertEquals(2, sdJwt.undisclosedPayload.getValue("exp").jsonPrimitive.int)
+        assertEquals(buildJsonObject { put("idx", 7) }, sdJwt.undisclosedPayload.getValue("status"))
+        assertEquals(listOf("given_name"), sdJwt.disclosureObjects.filterIsInstance<ObjectPropertyDisclosure>().map { it.key })
+    }
+
     private fun verifyIssuerAndSubjectId(credential: JsonObject, issuerId: String, subjectId: String) {
         assertEquals(expected = issuerId, actual = credential["issuer"]?.jsonPrimitive?.contentOrNull)
         assertEquals(
@@ -779,272 +968,4 @@ class OpenId4VciTest {
             )
         )
     }
-
-    @Test
-    fun testWalletRelatedIsolatedFunctions() = runTest {
-        //
-        // Issuer
-        //
-
-        // Setup Issuer - Currently, the deployed one is used
-        val httpClient = testHttpClient()
-        val createCredentialOfferRequestBody = buildJsonObject {
-            put("issuerKey", buildJsonObject {
-                put("type", "jwk")
-                put("jwk", ISSUER_DID_KEY.exportJWKObject())
-            }
-            )
-            put("issuerDid", ISSUER_DID)
-            put("credentialConfigurationId", "OpenBadgeCredential_jwt_vc_json")
-            put("credentialData", Json.parseToJsonElement(openBadgeCredentialData).jsonObject)
-            put(
-                "mapping", Json.parseToJsonElement(
-                    """
-                {
-                     "id":"<uuid>",
-                     "issuer":{
-                        "id":"<issuerDid>"
-                     },
-                     "credentialSubject":{
-                        "id":"<subjectDid>"
-                     },
-                     "issuanceDate":"<timestamp>",
-                     "expirationDate":"<timestamp-in:365d>"
-                  }
-                """.trimIndent()
-                ).jsonObject
-            )
-        }
-
-        // Create Offer In Issuer API and get it as a String
-        val credentialOfferUrlString = httpClient.post("${DEPLOYED_ISSUER_BASE_URL}/openid4vc/jwt/issue") {
-            setBody(Json.encodeToJsonElement(createCredentialOfferRequestBody))
-        }.expectSuccess().body<String>()
-
-        //
-        // Wallet
-        //
-        println("--- Wallet ---")
-        println("Start: Credential offer = $credentialOfferUrlString")
-
-        // Wallet API gets CredentialOfferString somehow.
-        // Wallet parses it.
-        val credentialOffer = OpenID4VCI.parseAndResolveCredentialOfferRequestUrl(credentialOfferUrlString)
-        println("Decoded credential offer: $credentialOffer")
-
-        // W: resolveIssuerMetadataByCredentialOffer (CredOfferObject) -> OpenIDProvideMetadataObject
-        val resolvedCIProviderMetadata = OpenID4VCI.resolveCIProviderMetadata(credentialOffer)
-        println("Resolved CI Provider Metadata: $resolvedCIProviderMetadata")
-
-
-        // The Wallet API checks if the offer has a preauthorized or authorization code (check GrantTypes.isAvailableIn() or so)
-        // Its Pre-Authorized
-        // The Wallet API constructs the Token the Request as follows (considering make this with type safety with sealed classed (e.g. TokenRequest() -> AuthorizationCode(), PreAuthorizedCode()) :
-        val tokenRequest = TokenRequest.PreAuthorizedCode(
-            preAuthorizedCode = credentialOffer.grants[GrantType.pre_authorized_code.value]!!.preAuthorizedCode!!,
-            clientId = null,  // The Wallet API should check for token_endpoint_auth_method in Issuer Metadata to see what client authentication types are supported.
-        )
-        println("Sending token request... $tokenRequest")
-
-        val tokenResponse = OpenID4VCI.sendTokenRequest(
-            providerMetadata = resolvedCIProviderMetadata,
-            tokenRequest = tokenRequest
-        )
-        println("Response to token request is: $tokenResponse")
-
-        // W: sendTokenRequest (code or preauthCode ) -> TokenRepsonseObject
-
-        println("Validating token response...")
-        // Wallet Validates the response ( check if there is successful and contains the required access_token)
-        OpenID4VCI.validateTokenResponse(tokenResponse)
-        println("Token response is valid!")
-
-        /*
-        The Wallet should check if it should create a proof.
-
-        The scenario where proof_types_supported is empty or missing but the issuer still sends a c_nonce needs to be handled explicitly. Since proof is optional in OID4VCI, we need to carefully distinguish between:
-           - Issuer explicitly supporting certain proof types (proof_types_supported is present).
-           - Issuer not specifying any proof type (proof_types_supported is empty).
-           - Issuer sending a c_nonce despite not specifying proof support (likely for replay attack protection).
-
-         Possible cases:
-           A. If proof_types_supported = "true", wallet must send proof.
-           B. If proof_types_supported = "false" AND c_nonce is not provided, wallet skips proof.
-           C. If proof_types_supported = "false" BUT c_nonce is provided, wallet should still generate proof to include the c_nonce (for replay protection).
-
-         Steps:
-         1. The wallet should check if there is the proof_types_supported in credential_configurations_supported(in Issuer Metadata), if its there it checks for the proof_type (i.e. jwt, ctw or ldp_vp) - currently the issuer implementation is does not contain this
-             {
-                  "cryptographic_binding_methods_supported": ["did:example", "jwk", "cose_key],
-                  "proof_types_supported": [
-                    {
-                      "proof_type": "jwt",
-                      "proof_signing_alg_values_supported": ["ES256", "EdDSA", "ES256K"]
-                    },
-                    {
-                      "proof_type": "cwt",
-                      "proof_signing_alg_values_supported": ["ES256"]
-                    }
-                  ]
-                }
-
-
-            It selects a proof type that both the issuer and wallet support (e.g., jwt or cwt).
-            If proof_types_supported is defined and not empty → Select a supported proof type (jwt, cwt, etc.).
-            If proof_types_supported is empty or missing:
-                If c_nonce is provided, the wallet must still generate proof, but it must guess the proof type based on its own capabilities and common standards (e.g., jwt).
-                If c_nonce is not provided, wallet skips proof since it's not required.
-
-         2. When the proofType is defined we need to check the `proof_signing_alg_values_supported` (i.e. ES256) and choose a supported algorithm
-            If a proof type was selected, choose a compatible algorithm from proof_signing_alg_values_supported.
-            If no supported algorithm is found, we should stop with an error (but maybe for compatibility??).
-
-
-         3. Then, the wallet should check the cryptographic_binding_methods_supported to understand with which key material will sign the proof (i.e. keys in JWK format `jwk`, keys expressed as a COSE Key `cose_key` or a specific did method, (e.g did:key), currently the issuer implementation is wrong
-            If cryptographic_binding_methods_supported is specified, select a compatible method (did, jwk, etc.).
-            If missing, default to a commonly supported method (e.g., did, jwk).
-            If no compatible method is found, stop with an error (but maybe for compatibility??).
-
-                sealed class ProofHandlingResult {
-                    object SkipProof : ProofHandlingResult()  // No proof required, skip this step
-                    object ProceedWithJWT : ProofHandlingResult() // Continue with JWT-based proof flow
-                    data class TodoHandleOtherProofs(val proofTypes: List<ProofType>) : ProofHandlingResult() // Handle non-JWT proofs
-                    object ProceedWithChosenProof : ProofHandlingResult() // Proof is not required, but c_nonce exists → choose proof or Continue with JWT-based proof flow
-                }
-        */
-
-        // 4. The Wallet API constructs the credential request
-        // The wallet constructs the proof based on the selected proof type, signing algorithm, and binding method.
-        // If c_nonce is provided, it is included in the proof in a specific parameter based on `proof_type`.
-        // The proof is included in the credential request and sent to the issuer.
-
-        println("> Constructing credential request: vvv")
-
-        val nonce = tokenResponse.cNonce
-        println("cNonce: $nonce")
-
-        val offeredCredentials = OpenID4VCI.resolveOfferedCredentials(
-            credentialOffer = credentialOffer,
-            providerMetadata = resolvedCIProviderMetadata
-        )
-        println("Offered credentials (${offeredCredentials.size}x) are: $offeredCredentials")
-
-        assertEquals(1, offeredCredentials.size)
-
-        println("Using #0 credential offer")
-
-        val offeredCredential = offeredCredentials[0]
-        println("Offered credential: $offeredCredential")
-
-        val holderDid = WALLET_DID
-        val holderKey = JWKKey.importJWK(WALLET_KEY).getOrThrow()
-        val holderKeyId = holderKey.getKeyId()
-        val proofKeyId = "$holderDid#$holderKeyId"
-
-        println("Data for PoP: holderDid = $holderDid, holderKey = $holderKey, holderKeyId = $holderKeyId, proofKeyId = $proofKeyId")
-
-        val proofOfPossession = ProofOfPossession.JWTProofBuilder(
-            issuerUrl = resolvedCIProviderMetadata.credentialIssuer!!,
-            clientId = WALLET_CLIENT_ID,
-            nonce = nonce,
-            keyId = proofKeyId
-        ).build(
-            key = holderKey
-        )
-        println("Built proof of possession: $proofOfPossession")
-
-        val accessToken = tokenResponse.accessToken!!
-        println("Access token of token response was: $accessToken")
-
-        val credentialRequest = CredentialRequest.forOfferedCredential(
-            offeredCredential = offeredCredential,
-            proof = proofOfPossession
-        )
-        println("Credential request for offered credential is: $credentialRequest")
-
-        // 5. The Wallet API sends the credential request
-        println("Sending credential request...")
-        val credentialResponse = OpenID4VCI.sendCredentialRequest(
-            providerMetadata = resolvedCIProviderMetadata,
-            accessToken = accessToken,
-            credentialRequest = credentialRequest
-        )
-        println("Response to credential request: $credentialResponse")
-        println("-> Credential response success: ${credentialResponse.isSuccess}")
-
-        assertNotNull(credentialResponse.credential)
-
-        println("Signed credential is: ${credentialResponse.credential}")
-        println("Credential data is: ${credentialResponse.credential.jsonPrimitive.content.decodeJws().payload["vc"]?.jsonObject}")
-    }
 }
-
-fun testHttpClient(token: String? = null, doFollowRedirects: Boolean = true) = HttpClient(CIO) {
-    install(ContentNegotiation) {
-        json(
-            Json {
-                explicitNulls = false
-                encodeDefaults = true
-            }
-        )
-    }
-    install(DefaultRequest) {
-        contentType(ContentType.Application.Json)
-        host = "127.0.0.1"
-        port = 22222
-
-        if (token != null) bearerAuth(token)
-    }
-    install(Logging) {
-        level = LogLevel.ALL
-    }
-    followRedirects = doFollowRedirects
-}
-
-fun HttpResponse.expectSuccess() = also {
-    check(it.status.isSuccess()) { "Expected success for request ${it.request.url}, but was: $it" }
-}
-
-private val openBadgeCredentialData = """
-      {
-          "@context": [
-            "https://www.w3.org/2018/credentials/v1",
-            "https://purl.imsglobal.org/spec/ob/v3p0/context.json"
-          ],
-          "id": "urn:uuid:THIS WILL BE REPLACED WITH DYNAMIC DATA FUNCTION (see below)",
-          "type": [
-            "VerifiableCredential",
-            "OpenBadgeCredential"
-          ],
-          "name": "JFF x vc-edu PlugFest 3 Interoperability",
-          "issuer": {
-            "type": [
-              "Profile"
-            ],
-            "name": "Jobs for the Future (JFF)",
-            "url": "https://www.jff.org/",
-            "image": "https://w3c-ccg.github.io/vc-ed/plugfest-1-2022/images/JFF_LogoLockup.png"
-          },
-          "credentialSubject": {
-            "type": [
-              "AchievementSubject"
-            ],
-            "achievement": {
-              "id": "urn:uuid:ac254bd5-8fad-4bb1-9d29-efd938536926",
-              "type": [
-                "Achievement"
-              ],
-              "name": "JFF x vc-edu PlugFest 3 Interoperability",
-              "description": "This wallet supports the use of W3C Verifiable Credentials and has demonstrated interoperability during the presentation request workflow during JFF x VC-EDU PlugFest 3.",
-              "criteria": {
-                "type": "Criteria",
-                "narrative": "Wallet solutions providers earned this badge by demonstrating interoperability during the presentation request workflow. This includes successfully receiving a presentation request, allowing the holder to select at least two types of verifiable credentials to create a verifiable presentation, returning the presentation to the requestor, and passing verification of the presentation and the included credentials."
-              },
-              "image": {
-                "id": "https://w3c-ccg.github.io/vc-ed/plugfest-3-2023/images/JFF-VC-EDU-PLUGFEST3-badge-image.png",
-                "type": "Image"
-              }
-            }
-          }
-        }
-      """.trimIndent()

@@ -1,0 +1,22 @@
+{
+  "name": "@waltid/demo-portal2",
+  "private": true,
+  "scripts": {
+    "dev": "nuxi dev",
+    "build": "nuxi build",
+    "generate": "nuxi generate",
+    "start": "node .output/server/index.mjs",
+    "test": "node --test --experimental-strip-types utils/*.test.ts",
+    "test:proxy": "node --test tests/portalProxy.test.mjs"
+  },
+  "dependencies": {
+    "lossless-json": "4.3.4",
+    "qrcode.vue": "^3.6.0"
+  },
+  "devDependencies": {
+    "@nuxtjs/tailwindcss": "^6.13.2",
+    "@types/node": "^25.9.3",
+    "nuxt": "3.19.0",
+    "typescript": "5.9.3"
+  }
+}

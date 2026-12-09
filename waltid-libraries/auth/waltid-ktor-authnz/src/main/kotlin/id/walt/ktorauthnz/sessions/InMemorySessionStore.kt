@@ -1,12 +1,25 @@
 package id.walt.ktorauthnz.sessions
 
+import id.walt.ktorauthnz.utils.ExternalMappingList
+import id.walt.ktorauthnz.exceptions.AuthSessionNotFoundException
 import io.klogging.logger
+import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.minutes
 
-class InMemorySessionStore : SessionStore {
+/**
+ * Sessions in process memory. A session is dropped once past its expiration, and an unfinished one
+ * [pendingSessionLifetime] after it was opened - so abandoned logins do not pile up.
+ */
+class InMemorySessionStore(
+    val pendingSessionLifetime: Duration = 15.minutes,
+    private val clock: Clock = Clock.System,
+) : SessionStore {
 
     override val name = "in_memory"
 
     private val log = logger("InMemorySessionStore")
+    private val lock = Any()
 
     /** Session ID -> Session */
     val sessions = HashMap<String, AuthSession>()
@@ -20,56 +33,103 @@ class InMemorySessionStore : SessionStore {
     /** Internal ID -> external ID */
     val externalIdMappingBackward = HashMap<String, String>()
 
-    override suspend fun resolveSessionById(sessionId: String): AuthSession =
-        sessions[sessionId] ?: error("Unknown session id: $sessionId")
+    private fun AuthSession.isExpired(): Boolean {
+        val now = clock.now()
+        return expiration?.let { now > it } == true ||
+                (!status.isSuccess() && createdAt?.let { now > it + pendingSessionLifetime } == true)
+    }
 
-    private fun removeSessionIdFromAccountSessions(sessionId: String, accountId: String) {
-        if (sessions.containsKey(sessionId)) {
-            if (accountSessions.containsKey(accountId)) {
-                val sessionsForAccount = accountSessions[accountId]?.toMutableList()
-                if (sessionsForAccount != null) {
-                    sessionsForAccount.removeIf { it == sessionId }
-                    accountSessions[accountId] = sessionsForAccount
-                }
+    /** Drops [sessionId] if it expired; returns the live session. Call with [lock] held. */
+    private fun live(sessionId: String): AuthSession? {
+        val session = sessions[sessionId] ?: return null
+        if (!session.isExpired()) return session
+        session.accountId?.let { removeSessionIdFromAccountSessions(sessionId, it) }
+        sessions.remove(sessionId)
+        dropExternalIdMappings(sessionId)
+        return null
+    }
+
+    /** The external ids (e.g. the OIDC `sid`) of a session that is gone. Call with [lock] held. */
+    private fun dropExternalIdMappings(sessionId: String) {
+        for (namespace in ExternalMappingList.ALL_EXTERNAL_MAPPINGS) {
+            externalIdMappingBackward.remove("externalid-backward:$namespace:$sessionId")?.let { externalId ->
+                externalIdMappingForward.remove("externalid-forward:$namespace:$externalId")
             }
         }
     }
 
-    private suspend fun removeSessionIdFromAccountSessions(sessionId: String) {
-        if (sessions.containsKey(sessionId)) {
-            resolveSessionById(sessionId).accountId?.let { removeSessionIdFromAccountSessions(sessionId, it) }
-        }
+    private var storesSinceSweep = 0
+
+    private fun sweep() {
+        if (++storesSinceSweep < SWEEP_EVERY) return
+        storesSinceSweep = 0
+        sessions.keys.toList().forEach { live(it) }
+    }
+
+    override suspend fun findSessionById(sessionId: String): AuthSession? = synchronized(lock) {
+        live(sessionId)?.copy()
+    }
+
+    override suspend fun resolveSessionById(sessionId: String): AuthSession =
+        findSessionById(sessionId) ?: throw AuthSessionNotFoundException(sessionId)
+
+    private fun removeSessionIdFromAccountSessions(sessionId: String, accountId: String) {
+        val remaining = accountSessions[accountId].orEmpty() - sessionId
+        if (remaining.isEmpty()) accountSessions.remove(accountId) else accountSessions[accountId] = remaining
     }
 
     override suspend fun dropSession(id: String) {
         log.debug { "Dropping session: $id" }
-
-        runCatching {
-            removeSessionIdFromAccountSessions(id)
+        synchronized(lock) {
+            sessions[id]?.accountId?.let { removeSessionIdFromAccountSessions(id, it) }
+            sessions.remove(id)
+            dropExternalIdMappings(id)
         }
-
-        sessions.remove(id)
     }
 
     override suspend fun storeSession(session: AuthSession) {
         log.debug { "Saving session: $session" }
-        sessions[session.id] = session
+        synchronized(lock) {
+            val storedSession = session.copy()
+            val previous = sessions.put(session.id, storedSession)
+            previous?.accountId
+                ?.takeIf { it != session.accountId }
+                ?.let { removeSessionIdFromAccountSessions(session.id, it) }
+            storedSession.accountId?.let { accountId ->
+                accountSessions[accountId] = (accountSessions[accountId].orEmpty() + storedSession.id).distinct()
+            }
+            sweep()
+        }
+    }
+
+    override suspend fun listSessionsForAccount(accountId: String): List<AuthSession> = synchronized(lock) {
+        accountSessions[accountId].orEmpty().mapNotNull { live(it)?.copy() }
     }
 
     override suspend fun invalidateAllSessionsForAccount(accountId: String) {
-        val sessionIds = accountSessions.remove(accountId)
-        sessionIds?.forEach {
-            sessions.remove(it)
+        synchronized(lock) {
+            accountSessions.remove(accountId)?.forEach { sessions.remove(it); dropExternalIdMappings(it) }
         }
     }
 
     override suspend fun storeExternalIdMapping(namespace: String, externalId: String, internalSessionId: String) {
-        externalIdMappingForward["externalid-forward:$namespace:$externalId"] = internalSessionId
-        externalIdMappingBackward["externalid-backward:$namespace:$internalSessionId"] = externalId
+        synchronized(lock) {
+            val forwardKey = "externalid-forward:$namespace:$externalId"
+            val backwardKey = "externalid-backward:$namespace:$internalSessionId"
+            externalIdMappingForward[forwardKey]?.let { previousInternal ->
+                externalIdMappingBackward.remove("externalid-backward:$namespace:$previousInternal")
+            }
+            externalIdMappingBackward[backwardKey]?.let { previousExternal ->
+                externalIdMappingForward.remove("externalid-forward:$namespace:$previousExternal")
+            }
+            externalIdMappingForward[forwardKey] = internalSessionId
+            externalIdMappingBackward[backwardKey] = externalId
+        }
     }
 
-    override suspend fun resolveExternalIdMapping(namespace: String, externalId: String): String? =
+    override suspend fun resolveExternalIdMapping(namespace: String, externalId: String): String? = synchronized(lock) {
         externalIdMappingForward["externalid-forward:$namespace:$externalId"]
+    }
 
     private fun removeExternalIdMapping(namespace: String, externalId: String?, internalSessionId: String?) {
         if (externalId != null) externalIdMappingForward.remove("externalid-forward:$namespace:$externalId")
@@ -77,12 +137,20 @@ class InMemorySessionStore : SessionStore {
     }
 
     override suspend fun dropExternalIdMappingByExternal(namespace: String, externalId: String) {
-        val internalSessionId = externalIdMappingForward["externalid-forward:$namespace:$externalId"]
-        removeExternalIdMapping(namespace, externalId, internalSessionId)
+        synchronized(lock) {
+            val internalSessionId = externalIdMappingForward["externalid-forward:$namespace:$externalId"]
+            removeExternalIdMapping(namespace, externalId, internalSessionId)
+        }
     }
 
     override suspend fun dropExternalIdMappingByInternal(namespace: String, internalSessionId: String) {
-        val externalId = externalIdMappingBackward["externalid-backward:$namespace:$internalSessionId"]
-        removeExternalIdMapping(namespace, externalId, internalSessionId)
+        synchronized(lock) {
+            val externalId = externalIdMappingBackward["externalid-backward:$namespace:$internalSessionId"]
+            removeExternalIdMapping(namespace, externalId, internalSessionId)
+        }
+    }
+
+    private companion object {
+        const val SWEEP_EVERY = 256
     }
 }

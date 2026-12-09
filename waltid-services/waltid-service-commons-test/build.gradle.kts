@@ -5,6 +5,12 @@ plugins {
 
 group = "id.walt"
 
+kotlin {
+    compilerOptions {
+        allWarningsAsErrors.set(true)
+    }
+}
+
 
 dependencies {
 
@@ -13,12 +19,15 @@ dependencies {
     }
 
     api(project(":waltid-services:waltid-service-commons"))
+    api(project(":waltid-libraries:protocols:waltid-openid4vci"))
+    implementation(project(":waltid-libraries:crypto:waltid-crypto"))
     api(identityLibs.ktor.server.test.host)
 
     // Testing
     implementation(kotlin("test"))
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
-    implementation(identityLibs.ktor.client.okhttp)
+    testImplementation(kotlin("test"))
+    implementation(identityLibs.kotlinx.coroutines.service.test)
+    implementation(identityLibs.ktor.client.java)
     implementation(identityLibs.ktor.client.content.negotiation)
     implementation(identityLibs.ktor.serialization.kotlinx.json)
     implementation(identityLibs.ktor.client.logging)
@@ -34,7 +43,7 @@ configurations {
 }
 
 // Package the test classes in a jar
-val testJar by tasks.register<Jar>(Jar::class.toString()) {
+val testJar = tasks.register<Jar>(Jar::class.toString()) {
     archiveClassifier.set("test")
     from(sourceSets["test"].output)
 }

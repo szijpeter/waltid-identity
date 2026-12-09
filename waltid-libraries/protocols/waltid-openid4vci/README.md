@@ -30,9 +30,56 @@ The library includes:
 - **Authorization Endpoint** - Handles authorization requests and generates authorization codes
 - **Token Endpoint** - Issues access tokens for credential requests
 - **JWT Access Tokens** - JWT-based access token generation and signing
+- **Credential Key Attestations** - [JWT and standalone proof verification with multi-key credential binding](#key-attestation-limits)
 - **Request Validation** - Validates authorization and token requests according to OAuth2/OpenID4VCI specs
 - **Repository Interfaces** - Pluggable storage for authorization codes and pre-authorized codes
 - **Session Management** - Session tracking for issuance flows
+
+## PKCE
+
+The OAuth provider handles PKCE internally through `PkceService`, configured by
+`OAuth2ProviderConfig.pkceServiceConfig`. Both direct authorization and PAR use the same
+validation. The default configuration supports S256 and permits requests without PKCE;
+set `PkceServiceConfig(requirePkce = { true })` to require it. Supplied PKCE is always enforced.
+The suspend callback resolves the requirement when an authorization request or a code issued
+without PKCE is checked. Providers shared by multiple issuers can resolve the current issuer's
+policy from request context. A policy change never disables verification of a stored challenge.
+An omitted challenge method means `plain` under RFC 7636 and is rejected by the default
+S256-only configuration.
+
+Continue using `createAuthorizationRequest`, `createAuthorizationResponse`, the PAR
+methods, and `createAccessTokenRequest` / `createAccessTokenResponse`. The provider binds
+the challenge to the code and verifies the token request before resolving credential
+authorization, signing tokens, or writing refresh tokens. PKCE failures consume the code
+under the existing one-time redemption contract. Use the provider's normal response/error
+writers; issuer endpoint code needs no additional PKCE verification.
+
+Authorization-code repository implementations must persist `AuthorizationCodeRecord.pkceBinding`:
+`PkceBinding.NotUsed` explicitly records an authorization without PKCE, while
+`PkceBinding.Challenge` records the challenge and method. A missing binding identifies an
+older record and is rejected with `invalid_grant`. Release the library and updated store
+adapters together; pending authorizations from older releases must restart. No verifier is
+stored with the code or copied into the persisted refresh-token request.
+
+Use `Pkce.generateCodeVerifier()` and `Pkce.generateS256CodeChallenge(verifier)` for client
+generation. Verifiers contain 43–128 ASCII unreserved characters; generated values use
+cryptographically secure random bytes and unpadded base64url. The wallet's existing
+`PKCEManager` API delegates to these primitives. Custom challenge methods implement
+`PkceCodeChallengeMethod` and are explicitly registered in `PkceServiceConfig.methods`;
+metadata must use that configuration's `supportedCodeChallengeMethods`.
+
+RFC 7636 Appendix B example (generate a fresh verifier for every real authorization):
+
+```text
+code_verifier:         dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk
+code_challenge:        E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+code_challenge_method: S256
+```
+
+Malformed authorization parameters and missing/repeated verifiers return `invalid_request`.
+Invalid or mismatched verifiers, verifiers supplied without an original challenge, and
+unknown code binding state return `invalid_grant`. Verifier validation uses raw parameter
+multiplicity and ASCII ranges; blank or non-ASCII input is never silently normalized.
 
 ## Main Purpose
 
@@ -91,16 +138,16 @@ The library provides a flexible, framework-agnostic OAuth2 provider:
 ```kotlin
 interface OAuth2Provider {
     // Authorization endpoint
-    fun createAuthorizeRequest(parameters: Map<String, String>): AuthorizeRequestResult
-    suspend fun createAuthorizeResponse(request: AuthorizationRequest, session: Session): AuthorizeResponseResult
+    suspend fun createAuthorizationRequest(parameters: Map<String, List<String>>): AuthorizationRequestResult
+    suspend fun createAuthorizationResponse(authorizationRequest: AuthorizationRequest, session: Session): AuthorizationResponseResult
     
     // Token endpoint
-    fun createAccessRequest(parameters: Map<String, String>, session: Session? = null): AccessRequestResult
-    suspend fun createAccessResponse(request: AccessTokenRequest): AccessResponseResult
+    suspend fun createAccessTokenRequest(parameters: Map<String, List<String>>, session: Session? = null): AccessTokenRequestResult
+    suspend fun createAccessTokenResponse(request: AccessTokenRequest): AccessTokenResponseResult
     
     // Response formatting (framework-agnostic)
-    fun writeAuthorizeResponse(...): AuthorizeHttpResponse
-    fun writeAccessResponse(...): AccessHttpResponse
+    fun writeAuthorizationResponse(...): AuthorizationResponseHttp
+    fun writeAccessTokenResponse(...): AccessTokenResponseHttp
 }
 ```
 
@@ -111,7 +158,88 @@ The provider is configured via `OAuth2ProviderConfig`:
 - **Request Validators** - Parse and validate authorization/token requests
 - **Endpoint Handlers** - Handle grant type-specific logic
 - **Repositories** - Store authorization codes and pre-authorized codes
-- **Token Service** - Generate and sign access tokens
+- **Token Issuer** - Issue and sign access tokens
+
+### DPoP replay protection
+
+For a single-process issuer, set `dpopProofVerifier = DefaultDPoPProofVerifier()`
+in `OAuth2ProviderConfig`. Reuse the provider across requests so the verifier's
+in-memory repository remembers previous proofs. Client attestation is configured
+independently.
+
+When multiple replicas serve the same issuer, give each verifier a
+`ProofReplayRepository` from `id.walt.openid4vci.repository.replay` backed by shared storage.
+Its `recordIfUnused` operation atomically records the key in the supplied namespace
+until `retainUntil` and returns `false` if a live entry already exists.
+
+```kotlin
+val provider = buildOAuth2Provider(
+    config.copy(dpopProofVerifier = DefaultDPoPProofVerifier(proofReplayRepository)),
+)
+```
+
+### Pushed Authorization Requests
+
+- `pushedAuthorizationConfig = null`: PAR disabled; direct authorization allowed.
+- `PushedAuthorizationConfig(repository)`: PAR optional; both flows allowed.
+- `PushedAuthorizationConfig(repository, enforcePushedAuthorizationRequests = { true })`:
+  PAR required; direct authorization rejected.
+
+The enforcement lambda runs for each authorization request. The argument was previously
+a Boolean: change `true` to `{ true }`, or `false` to `{ false }`. Service configuration
+files still use Booleans. The default reference lifetime is 90 seconds and the prefix is
+`urn:ietf:params:oauth:request_uri:`. Applications configure HTTP routes and discovery metadata.
+
+`createPushedAuthorizationRequest(parameters, headers, parEndpointUri)` authenticates and validates
+the request. Custom `OAuth2Provider` implementations must update their override to accept
+`parEndpointUri: String?`. Callers can omit the headers and URI for proof-free requests.
+When verifying a DPoP proof, use the trusted public PAR endpoint URI as the expected target.
+`createPushedAuthorizationResponse(validatedRequest)` stores the request and returns a `request_uri`.
+For custom Kotlin integrations, remove the separate `clientAuthentication` parameter from
+overrides and call sites for `OAuth2Provider.createPushedAuthorizationResponse` and
+`PushedAuthorizationEndpointHandler.handlePushedAuthorizationEndpointRequest`, then rebuild.
+PAR still authenticates the client. The validated request carries the result in
+`authorizationRequest.authenticatedClient`, which is null when the client was unauthenticated.
+
+If you need to inspect fields on a custom request model, use
+`authorizationRequest.originalRequest()`. When forwarding, pass the received
+`authorizationRequest` so its validated DPoP binding stays attached.
+
+- A custom provider that wraps another provider calls
+  `underlyingProvider.createPushedAuthorizationResponse(authorizationRequest)`.
+- A custom handler that wraps another handler calls
+  `underlyingHandler.handlePushedAuthorizationEndpointRequest(authorizationRequest)`.
+`createAuthorizationRequest()` enforces PAR policy, checks client binding, consumes the
+reference, and revalidates the stored parameters. Extra browser authorization parameters
+are ignored.
+
+On redemption, `AuthorizationRequestValidator` receives stored parameters with endpoint-only
+client credentials removed. It must reject requests disallowed by current policy. A failure
+rejects redemption; success returns the original stored request, preserving its identity
+and authentication information. Direct requests also run the validator.
+
+Save the accepted request through login using `toDefaultAuthorizationRequest()`, then pass
+it to `createAuthorizationResponse()`. Callbacks must not redeem the PAR reference again.
+
+**Storage upgrade:** repositories now store `PARRecord.authorizationRequest` instead of
+`requestParameters`. `DefaultPARRecord` and `DefaultAuthorizationRequest` are serializable.
+The library provides no storage migration. Custom migrations must preserve the original
+client binding, authentication information, and expiry. OSS rejects legacy entries on
+read. ES migrations delete legacy PAR and external-login records before normal traffic
+resumes; see the Enterprise API README for the upgrade steps. Affected clients must
+restart authorization.
+
+### Key Attestation Limits
+
+`KeyAttestationConfig.maxAttestedKeys` defaults to **20 entries per attestation**, including
+duplicates, for both nested `proofs.jwt` key attestations and `proofs.attestation`.
+Larger arrays are rejected with `invalid_proof` before attested-key import or DID resolution.
+Set a positive value to override the limit, or explicitly set `null` to disable it.
+Direct `KeyAttestationVerificationOptions` callers use the same default.
+
+This is a library resource-protection default. `batch_size` still limits the number of
+proofs per request; it does not limit keys within an attestation. With both limits enabled,
+up to `batch_size × maxAttestedKeys` candidate bindings can be processed before deduplication.
 
 ### JWT Access Tokens
 
@@ -154,9 +282,9 @@ Build an OAuth2 provider with default handlers:
 
 ```kotlin
 import id.walt.openid4vci.core.*
-import id.walt.openid4vci.repository.authorization.DefaultAuthorizationCodeRepository
-import id.walt.openid4vci.repository.preauthorized.DefaultPreAuthorizedCodeRepository
-import id.walt.openid4vci.tokens.jwt.JwtAccessTokenService
+import id.walt.openid4vci.repository.authorization.InMemoryAuthorizationCodeRepository
+import id.walt.openid4vci.repository.preauthorized.InMemoryPreAuthorizedCodeRepository
+import id.walt.openid4vci.tokens.jwt.access.JwtAccessTokenIssuer
 
 // Create configuration
 val config = OAuth2ProviderConfig(
@@ -164,10 +292,10 @@ val config = OAuth2ProviderConfig(
     accessRequestValidator = DefaultAccessRequestValidator(),
     authorizeEndpointHandlers = AuthorizeEndpointHandlers(),
     tokenEndpointHandlers = TokenEndpointHandlers(),
-    authorizationCodeRepository = DefaultAuthorizationCodeRepository(),
-    preAuthorizedCodeRepository = DefaultPreAuthorizedCodeRepository(),
+    authorizationCodeRepository = InMemoryAuthorizationCodeRepository(),
+    preAuthorizedCodeRepository = InMemoryPreAuthorizedCodeRepository(),
     preAuthorizedCodeIssuer = PreAuthorizedCodeIssuer(),
-    tokenService = JwtAccessTokenService(signingKey, issuer)
+    accessTokenIssuer = JwtAccessTokenIssuer(signingKey, issuer)
 )
 
 // Build provider
@@ -202,36 +330,30 @@ when (val result = tokenRequestResult) {
 
 ### Custom Repositories
 
-Implement your own storage backends:
+Persist the entire authorization-code record, including `issuedAt`, `expiresAt`, and the
+PKCE binding. Implement `AuthorizationCodeRepository.consume(code)` as an atomic removal that
+returns the record once. The token handler checks expiry even if the store still has the record.
+
+Authorization codes default to 300 seconds. To configure a custom lifetime per issuer,
+supply the lifetime in seconds when building the provider.
 
 ```kotlin
-class DatabaseAuthorizationCodeRepository : AuthorizationCodeRepository {
-    override suspend fun store(code: String, session: Session, expiresAt: Instant) {
-        // Store in database
-    }
-    
-    override suspend fun retrieve(code: String): Session? {
-        // Retrieve from database
-    }
-    
-    override suspend fun remove(code: String) {
-        // Remove from database
-    }
-}
+authorizationCodeConfig = AuthorizationCodeConfig { currentIssuer.authorizationCodeLifetimeSeconds }
 ```
 
-### Custom Token Service
+The provider accepts 1 to 600 seconds. HAIP and FAPI 2.0 deployments must use 60 seconds or less.
+The provider requires fresh authorization for stored codes missing
+`issuedAt`. An outstanding code expires at the earlier of its stored expiry and its
+issuance time plus the currently configured lifetime.
 
-Implement custom access token generation:
+### Custom Token Issuer
+
+Implement custom access token issuance:
 
 ```kotlin
-class CustomAccessTokenService : AccessTokenService {
-    override suspend fun generateAccessToken(
-        clientId: String,
-        scopes: Set<String>,
-        session: Session
-    ): String {
-        // Custom token generation logic
+class CustomAccessTokenIssuer : AccessTokenIssuer {
+    override suspend fun issue(claims: Map<String, Any?>): String {
+        // Custom token issuance logic
     }
 }
 ```
@@ -242,7 +364,7 @@ class CustomAccessTokenService : AccessTokenService {
 - `core/Builder.kt` - Provider builder and configuration
 - `core/Config.kt` - Configuration data classes
 - `granttypehandlers/` - Grant type-specific handlers
-- `tokens/jwt/JwtAccessTokenService.kt` - JWT token generation
+- `tokens/jwt/access/JwtAccessTokenIssuer.kt` - JWT access token issuance
 - `validation/` - Request validation logic
 - `repository/` - Storage interfaces and default implementations
 
@@ -279,3 +401,107 @@ Licensed under the [Apache License, Version 2.0](https://github.com/walt-id/walt
 <div align="center">
 <img src="../../../assets/walt-banner.png" alt="walt.id banner" />
 </div>
+
+## Batch-aware issuance API migration
+
+Callers and custom implementations must migrate to the current API. No compatibility
+overload accepting direct credential data/status arguments is provided.
+`createCredentialResponse` takes `issuanceInputData: CredentialIssuanceInputProvider`
+for both one credential and multiple proof-bound copies. Both the crypto1 key overload
+and the `Crypto2CredentialSigningKey` overload remain supported; configured format
+handlers are selected automatically.
+
+Move per-copy data/status allocation into the provider:
+
+```kotlin
+val inputs = CredentialIssuanceInputProvider { count ->
+    List(count) {
+        CredentialIssuanceInput(credentialData = savedCredentialData)
+    }
+}
+// Pass inputs as issuanceInputData to the existing key-appropriate
+// createCredentialResponse overload, along with its other required arguments.
+```
+
+The provider runs after the complete proof collection has passed validation. Return
+exactly one input per selected credential binding, in binding order; allocate independent
+status entries there when required. Custom format handlers receive the complete
+`CredentialIssuanceBatch` and must process all ordered instances. Do not select only
+the first proof or allocate statuses before validation. There is no separate
+single/batch mode or bridge to the legacy OpenID4VC library.
+
+Each holder key can bind to at most one credential in a response. After proof verification,
+the provider compares the RFC 7638 thumbprints of the selected public keys. If two copies
+would share a key, it rejects the whole request with `invalid_proof` before accepting a
+deferred transaction or calling `CredentialIssuanceInputProvider.prepare`. This check also
+applies when an application supplies a custom `CredentialProofVerifier`.
+See [OpenID4VCI 1.0 §8.3](https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#section-8.3).
+
+Custom token handlers now accept `TokenResponseOptions`. When a
+`credentialAuthorizationResolver` is configured, call it after grant validation and
+before signing, add its `tokenClaims()` to the signed access token, and return the
+same immutable `credentialAuthorization` in `AccessTokenResponseResult.Success`.
+Refresh stores persist the initial `grantedAuthorizationDetails` and retain them
+through rotation; a narrower access token does not narrow the original refresh grant.
+The session's established selection and each token's authorization are distinct.
+
+### HTTP response cache headers
+
+HTTP response models supply endpoint-appropriate cache headers by default:
+
+```kotlin
+val response = NonceResponseHttp(status = 200, payload = noncePayload)
+// Forward response.status, response.payload, and response.headers to your HTTP framework.
+```
+
+Token, PAR, and credential responses default to `Cache-Control: no-store` and
+`Pragma: no-cache`; nonce and attestation challenge responses default to
+`Cache-Control: no-store` only. Explicit `headers` arguments replace these defaults.
+Provider error writers also preserve authentication and attestation challenge headers.
+
+For failures handled before the provider runs, route integrations can apply
+`OpenId4VciResponseHeaders.NO_STORE` from `id.walt.openid4vci.responses`.
+The library does not depend on a server framework.
+
+
+## Deferred attestation lifetime
+
+Deferred collection uses the WIA and KAs accepted for that transaction. Their verified
+validity bounds, original clock skew, client identity, and holder-key associations are
+retained privately. The shared library checks those lifetimes before signing and before
+delivering a saved response, including after a restart. Original PoP, proof age, and
+nonce checks are not replayed.
+
+The provider captures WIA evidence from verified access-token authentication and
+snapshots it automatically in `acceptCredentialRequest()`, together with the verified
+KA evidence. Acceptance checks the captured lifetimes before returning: expired or
+missing required evidence returns `credential_request_denied` without creating a
+transaction. Issuers do not decode private token claims or infer WIA requirements.
+The provider uses its existing client-authentication configuration resolver when a
+legacy transaction has no recorded requirement; optional authentication methods do
+not make WIA mandatory. Originally anonymous pre-authorized grants retain that
+profile through refresh.
+
+If a required attestation has expired, or required evidence is missing, collection
+returns `credential_request_denied`. Denial is permanent for that transaction: one
+expired KA denies the entire holder-key batch. Other transactions and completed
+datasets retain their progress. This transaction denial does not change the offer's
+operator approval decision.
+
+Refreshing an access token preserves its original WIA evidence and never replaces a
+transaction's accepted evidence. Resubmitting a Credential Request also keeps the
+original acceptance. Transactions stored before evidence capture fail closed when
+their required profile cannot be enforced. Standalone KAs without `exp` retain the
+existing optional-expiration rule; JWT-header KAs still require `exp`. Fresh-WUA
+replacement and attestation status-list enforcement are separate work (status: F6).
+
+`createCredentialResponse` validates accepted evidence before allocation and signing.
+`createDeferredCredentialResponse` validates the persisted claim for both fresh and
+checkpointed credentials, prepares response encryption, and rechecks lifetime before
+returning `CredentialResponseResult.Success` or `Failure`. The response writer only
+formats that prepared output; it does not resolve transactions or decide denial.
+
+The shared `DeferredIssuanceStore` persists transaction denial. Embedding services
+provide a `DeferredCredentialResponseContext` with the accepted claim and store-backed
+coordinator, and perform usage accounting and successful-result writes only after
+response creation succeeds. Runtime response bodies are excluded from checkpoints.

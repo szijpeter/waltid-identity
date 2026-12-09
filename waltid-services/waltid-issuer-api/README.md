@@ -14,11 +14,13 @@ protocol.</p>
   
   <h2>Status</h2>
   <p align="center">
-    <img src="https://img.shields.io/badge/🟢%20Actively%20Maintained-success?style=for-the-badge&logo=check-circle" alt="Status: Actively Maintained" />
+    <img src="https://img.shields.io/badge/🟠%20Planned%20Deprecation-orange?style=for-the-badge&logo=clock" alt="Status: Planned Deprecation" />
     <br/>
-    <em>This project is being actively maintained by the development team at walt.id.<br />Regular updates, bug fixes, and new features are being added.</em>
+    <em>This project is still supported by the development team at walt.id, but is planned for deprecation.<br />For new OpenID4VCI 1.0 integrations, use the Issuer API 2 service.</em>
   </p>
 </div>
+
+> **Planned deprecation:** This service remains available for existing draft-based issuer integrations. New issuer integrations should use [waltid-issuer-api2](../waltid-issuer-api2), which implements OpenID4VCI 1.0.
 
 Refer to the
 [walt.id documentation](https://docs.walt.id/community-stack/issuer/getting-started)
@@ -175,3 +177,16 @@ Licensed under the [Apache License, Version 2.0](https://github.com/walt-id/walt
 <div align="center">
 <img src="../../assets/walt-banner.png" alt="walt.id banner" />
 </div>
+
+## X.509 examples
+
+The `waltid.x509` Gradle plugin generates separate synthetic onboarding, mDL and SD-JWT chains when the
+issuer resources are built. Swagger and the integration tests use the matching keys and
+certificates. All example keys are public demonstration material.
+
+The verifier build copies only the public mDL root. Build the two services together to share
+that root. For separate builds, set `trusted_root_cas` in the verification request to the
+root shown in the issuer's mDoc endpoint documentation.
+
+A clean build can change keys. Rebuild and redeploy to refresh examples when the plugin
+renews certificates within 30 days of expiry.

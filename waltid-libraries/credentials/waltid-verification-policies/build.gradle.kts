@@ -7,15 +7,11 @@ plugins {
 group = "id.walt.policies"
 
 
-fun getSetting(name: String) = providers.gradleProperty(name).orNull.toBoolean()
-val enableIosBuild = getSetting("enableIosBuild")
-
 kotlin {
-    js(IR) {
+    js {
         outputModuleName = "verification-policies"
     }
 
-    applyDefaultHierarchyTemplate()
     if (enableIosBuild) {
         iosArm64()
         iosSimulatorArm64()
@@ -23,7 +19,7 @@ kotlin {
 
     sourceSets {
         commonMain.dependencies {
-            implementation("com.eygraber:jsonpathkt-kotlinx:3.0.2")
+            implementation(identityLibs.jsonpathkt)
             // JSON
             implementation(identityLibs.kotlinx.serialization.json)
             implementation(identityLibs.optimumcode.jsonschemavalidator)
@@ -32,6 +28,10 @@ kotlin {
             implementation(project(":waltid-libraries:credentials:waltid-dif-definitions-parser"))
             implementation(project(":waltid-libraries:sdjwt:waltid-sdjwt"))
             implementation(project(":waltid-libraries:credentials:waltid-mdoc-credentials"))
+            implementation(project(":waltid-libraries:credentials:waltid-status-list"))
+            implementation(project(":waltid-libraries:credentials:waltid-digital-credentials"))
+            implementation(project(":waltid-libraries:credentials:waltid-verification-policies2"))
+            implementation(project(":waltid-libraries:credentials:waltid-credential-key-resolver"))
             implementation(project(":waltid-libraries:crypto:waltid-crypto"))//for Base64Utils
             implementation(project(":waltid-libraries:crypto:waltid-cose"))
 
@@ -47,7 +47,7 @@ kotlin {
             // Coroutines
             implementation(identityLibs.kotlinx.coroutines.core)
 
-            implementation("com.soywiz:korlibs-io:6.0.2")
+            implementation(identityLibs.korlibs.io)
         }
         commonTest.dependencies {
             implementation(kotlin("test"))
@@ -56,14 +56,13 @@ kotlin {
         jvmTest.dependencies {
             implementation(identityLibs.kotlinx.serialization.json)
             implementation(identityLibs.slf4j.simple)
+            implementation(project(":waltid-libraries:waltid-did"))
+            implementation(project(":waltid-libraries:crypto:waltid-x509"))
             implementation(identityLibs.junit.jupiter.params)
             implementation(identityLibs.ktor.server.test.host)
             implementation(identityLibs.ktor.server.content.negotiation)
             implementation(identityLibs.ktor.server.netty)
-            implementation("io.mockk:mockk:1.14.9")
-        }
-        if (enableIosBuild) {
-            iosMain.dependencies {}
+            implementation(identityLibs.mockk)
         }
     }
 }

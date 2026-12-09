@@ -3,19 +3,21 @@ kind: ConfigMap
 metadata:
   name: verifier2-web-config
 data:
-  _features.conf : |
-    enabledFeatures = []
   web.conf: |
     webHost = "0.0.0.0"
     webPort = 3000
   verifier-service.conf: |
-    clientId: "did:jwk:eyJrdHkiOiJFQyIsImNydiI6IlAtMjU2Iiwia2lkIjoiX25kLVQyWVJZTFNtdUtrSlpsUkk2NDF6ckNJSkxUcGlIZXFNd1h1dmR1ZyIsIngiOiJHX1RnQmMwQmttTWlwaVFfNmdrYW1JbjNtbXA3aGNUclp1eXJMVG1rblAwIiwieSI6IlZrUk1aZFhZWFNNZmY1QUpMcm5IaU4weDVNVjZ1Xzh2ckFjeXRHVWU0ejQifQ"
-    clientMetadata: {}
+    # Unsigned sessions omit clientId, key, and x5c so verifier2 binds redirect_uri.
+    # Uncomment these for signed requests with the bundled example material.
+    # clientId: "x509_hash:OPpTDyXlg6WRu2-Qn4rpQcA9uVqSrNExCS8kCYUe09A"
+    clientMetadata: {client_name: "Verifier2",logo_uri: "https://images.squarespace-cdn.com/content/v1/609c0ddf94bcc0278a7cbdb4/4d493ccf-c893-4882-925f-fda3256c38f4/Walt.id_Logo_transparent.png"}
     urlPrefix: "https://verifier2.demo.walt.id/verification-session"
-    baseUrl = "https://verifier2.demo.walt.id"
     urlHost: "openid4vp://authorize"
-    key: {"type":"jwk","jwk":{"kty":"EC","d":"AEb4k1BeTR9xt2NxYZggdzkFLLUkhyyWvyUOq3qSiwA","crv":"P-256","kid":"_nd-T2YRYLSmuKkJZlRI641zrCIJLTpiHeqMwXuvdug","x":"G_TgBc0BkmMipiQ_6gkamIn3mmp7hcTrZuyrLTmknP0","y":"VkRMZdXYXSMff5AJLrnHiN0x5MV6u_8vrAcytGUe4z4"}}
-    x5c: ["MIIBVzCB/aADAgECAggNKZAvUrtimzAKBggqhkjOPQQDAjAfMR0wGwYDVQQDDBR2ZXJpZmllci5leGFtcGxlLmNvbTAeFw0yNTEwMTQwNjI0MjBaFw0yNjEwMTQwNjI0MjBaMB8xHTAbBgNVBAMMFHZlcmlmaWVyLmV4YW1wbGUuY29tMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEG/TgBc0BkmMipiQ/6gkamIn3mmp7hcTrZuyrLTmknP1WRExl1dhdIx9/kAkuuceI3THkxXq7/y+sBzK0ZR7jPqMjMCEwHwYDVR0RBBgwFoIUdmVyaWZpZXIuZXhhbXBsZS5jb20wCgYIKoZIzj0EAwIDSQAwRgIhAOu0RGM6BjVQUepeLBogw+ZD3MQ9vFppbPIGMPjtn/qdAiEAttfdfyXHfzJ2tr+Pczyckzv3NlM43461cvP96sIzOQA="]
+    # Public demo: network VICAL fetch only. Callers are not authenticated by this service.
+    vicalFetchEnabled: true
+    allowPrivateNetworkVical: false
+    # key: {"type":"jwk","jwk":{"kty":"EC","d":"AEb4k1BeTR9xt2NxYZggdzkFLLUkhyyWvyUOq3qSiwA","crv":"P-256","kid":"_nd-T2YRYLSmuKkJZlRI641zrCIJLTpiHeqMwXuvdug","x":"G_TgBc0BkmMipiQ_6gkamIn3mmp7hcTrZuyrLTmknP0","y":"VkRMZdXYXSMff5AJLrnHiN0x5MV6u_8vrAcytGUe4z4"}}
+    # x5c: ["MIIBVzCB/aADAgECAggNKZAvUrtimzAKBggqhkjOPQQDAjAfMR0wGwYDVQQDDBR2ZXJpZmllci5leGFtcGxlLmNvbTAeFw0yNTEwMTQwNjI0MjBaFw0yNjEwMTQwNjI0MjBaMB8xHTAbBgNVBAMMFHZlcmlmaWVyLmV4YW1wbGUuY29tMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEG/TgBc0BkmMipiQ/6gkamIn3mmp7hcTrZuyrLTmknP1WRExl1dhdIx9/kAkuuceI3THkxXq7/y+sBzK0ZR7jPqMjMCEwHwYDVR0RBBgwFoIUdmVyaWZpZXIuZXhhbXBsZS5jb20wCgYIKoZIzj0EAwIDSQAwRgIhAOu0RGM6BjVQUepeLBogw+ZD3MQ9vFppbPIGMPjtn/qdAiEAttfdfyXHfzJ2tr+Pczyckzv3NlM43461cvP96sIzOQA="]
 ---
 kind: Deployment
 apiVersion: apps/v1
@@ -50,9 +52,33 @@ spec:
             capabilities:
               drop:
                 - ALL
+          env:
+            - name: JAVA_TOOL_OPTIONS
+              value: -XX:MaxRAMPercentage=50.0 -XX:+ExitOnOutOfMemoryError
+          resources:
+            requests:
+              memory: "1Gi"
+            limits:
+              memory: "2Gi"
+          startupProbe:
+            httpGet:
+              path: /livez
+              port: 3000
+              scheme: HTTP
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 3000
+              scheme: HTTP
           volumeMounts:
             - name: verifier2-web-config
-              mountPath: "/waltid-verifier-api2/config/"
+              mountPath: "/waltid-verifier-api2/config/web.conf"
+              subPath: web.conf
+              readOnly: true
+            - name: verifier2-web-config
+              mountPath: "/waltid-verifier-api2/config/verifier-service.conf"
+              subPath: verifier-service.conf
               readOnly: true
             - name: verifier-request-signing
               mountPath: "/waltid-verifier-api2/request-signing-secret/"
@@ -85,7 +111,7 @@ kind: Ingress
 metadata:
   name: verifier2
   annotations:
-    kubernetes.io/ingress.class: "nginx"
+    kubernetes.io/ingress.class: "traefik"
     cert-manager.io/cluster-issuer: letsencrypt-prod
 spec:
   tls:
@@ -94,6 +120,63 @@ spec:
       secretName: verifier2-tls-secret
   rules:
     - host: verifier2.demo.walt.id
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: verifier2
+                port:
+                  name: http
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: legacy-verifier-redirect
+spec:
+  redirectRegex:
+    regex: ^https?://(verifier\.demo\.walt\.id|verifier\.portal\.walt\.id|verifier\.walt\.id)(:\d+)?(/.*)?$
+    replacement: https://verifier2.demo.walt.id/
+    permanent: true
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: verifier
+  annotations:
+    kubernetes.io/ingress.class: "traefik"
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    traefik.ingress.kubernetes.io/router.middlewares: identity-main-legacy-verifier-redirect@kubernetescrd
+spec:
+  tls:
+    - hosts:
+        - verifier.demo.walt.id
+        - verifier.portal.walt.id
+        - verifier.walt.id
+      secretName: verifier-tls-secret
+  rules:
+    - host: verifier.demo.walt.id
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: verifier2
+                port:
+                  name: http
+    - host: verifier.portal.walt.id
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: verifier2
+                port:
+                  name: http
+    - host: verifier.walt.id
       http:
         paths:
           - path: /

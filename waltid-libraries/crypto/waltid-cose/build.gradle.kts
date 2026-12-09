@@ -1,7 +1,3 @@
-@file:OptIn(ExperimentalKotlinGradlePluginApi::class)
-
-import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
-
 plugins {
     id("waltid.multiplatform.library")
     id("waltid.publish.maven")
@@ -10,9 +6,8 @@ plugins {
 
 group = "id.walt.crypto"
 
-
 kotlin {
-    js(IR) {
+    js {
         outputModuleName = "cose"
     }
 
@@ -29,24 +24,23 @@ kotlin {
 
             // Waltid
             implementation(project(":waltid-libraries:crypto:waltid-crypto"))
-
-            // Hashing
-            implementation(identityLibs.kotlincrypto.macs.hmac.sha2)
+            api(project(":waltid-libraries:crypto:waltid-crypto2"))
 
             implementation(identityLibs.kotlinx.coroutines.core)
+            implementation(identityLibs.okio)
         }
         commonTest.dependencies {
             implementation(identityLibs.kotlinx.serialization.json)
             implementation(kotlin("test-common"))
             implementation(kotlin("test-annotations-common"))
-            implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+            implementation(identityLibs.kotlinx.coroutines.test)
         }
         jvmMain.dependencies {
             implementation(identityLibs.nimbus.jose.jwt)
         }
         jvmTest.dependencies {
             // Logging
-            implementation("org.slf4j:slf4j-simple:2.0.17")
+            implementation(identityLibs.slf4j.simple)
 
             // Test
             implementation(kotlin("test"))
@@ -60,7 +54,6 @@ kotlin {
         jsTest.dependencies {
             implementation(kotlin("test-js"))
         }
-
     }
 }
 

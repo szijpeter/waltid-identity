@@ -1,5 +1,9 @@
 package id.walt.verifier2.w3c
 
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.ContentType
+import io.ktor.http.contentType
+
 import id.walt.commons.config.ConfigManager
 import id.walt.commons.testing.E2ETest
 import id.walt.credentials.formats.DigitalCredential
@@ -18,12 +22,18 @@ import id.walt.did.dids.resolver.LocalResolver
 import id.walt.policies2.vc.VCPolicyList
 import id.walt.policies2.vc.policies.CredentialSignaturePolicy
 import id.walt.verifier.openid.models.authorization.ClientMetadata
+import id.walt.verifier.openid.transactiondata.TransactionDataTypeRegistry
 import id.walt.verifier2.OSSVerifier2FeatureCatalog
 import id.walt.verifier2.OSSVerifier2ServiceConfig
+import id.walt.verifier2.useBoundVerifierAddress
+import id.walt.ktornotifications.core.KtorSessionNotifications
 import id.walt.verifier2.data.CrossDeviceFlowSetup
+import id.walt.verifier2.data.VerificationSessionUsage
 import id.walt.verifier2.data.GeneralFlowConfig
+import id.walt.verifier2.data.SessionEvent
 import id.walt.verifier2.data.Verification2Session
 import id.walt.verifier2.data.VerificationSessionSetup
+import id.walt.verifier2.events.Verifier2WebhookRecorder
 import id.walt.verifier2.handlers.sessioncreation.VerificationSessionCreationResponse
 import id.walt.verifier2.verifierModule
 import id.waltid.openid4vp.wallet.WalletPresentFunctionality2
@@ -81,12 +91,15 @@ class W3CVerifier2IntegrationTest {
         )
     )
 
-    private val verificationSessionSetup: VerificationSessionSetup = CrossDeviceFlowSetup(
-        core = GeneralFlowConfig(
-            dcqlQuery = w3cDcqlQuery,
-            policies = w3cPolicies
+    private fun verificationSessionSetup(notifications: KtorSessionNotifications): VerificationSessionSetup =
+        CrossDeviceFlowSetup(
+            core = GeneralFlowConfig(
+                dcqlQuery = w3cDcqlQuery,
+                policies = w3cPolicies,
+                sessionUsage = VerificationSessionUsage.SINGLE_ATTEMPT,
+                notifications = notifications,
+            )
         )
-    )
 
     private val walletCredentials = listOf(
         Json.decodeFromString<DigitalCredential>(
@@ -251,19 +264,19 @@ class W3CVerifier2IntegrationTest {
     @Test
     fun test() {
         val host = "127.0.0.1"
-        val port = 17031
 
-        E2ETest(host, port, true).testBlock(
+        Verifier2WebhookRecorder().start().use { webhook ->
+        E2ETest(host, 0, true).testBlock(
             features = listOf(OSSVerifier2FeatureCatalog),
             preload = {
                 ConfigManager.preloadConfig(
                     "verifier-service", OSSVerifier2ServiceConfig(
-                        clientId = "verifier2",
+                        clientId = null,
                         clientMetadata = ClientMetadata(
                             clientName = "Verifier2",
                             logoUri = "https://images.squarespace-cdn.com/content/v1/609c0ddf94bcc0278a7cbdb4/4d493ccf-c893-4882-925f-fda3256c38f4/Walt.id_Logo_transparent.png"
                         ),
-                        urlPrefix = "http://$host:$port/verification-session",
+                        urlPrefix = "http://$host/verification-session",
                         urlHost = "openid4vp://authorize"
                     )
                 )
@@ -276,12 +289,13 @@ class W3CVerifier2IntegrationTest {
             },
             module = Application::verifierModule
         ) {
+            useBoundVerifierAddress()
             val http = testHttpClient()
 
             // Create the verification session
             val verificationSessionResponse = testAndReturn("Create verification session") {
                 http.post("/verification-session/create") {
-                    setBody(verificationSessionSetup)
+                    setBody(verificationSessionSetup(webhook.notifications()))
                 }.body<VerificationSessionCreationResponse>()
             }
             println("Verification Session Response: $verificationSessionResponse")
@@ -294,6 +308,11 @@ class W3CVerifier2IntegrationTest {
             }
 
             val sessionId = verificationSessionResponse.sessionId
+
+            test("Default session creation wires holder binding") {
+                val created = http.get("/verification-session/$sessionId/info").body<Verification2Session>()
+                assertTrue(assertNotNull(created.policies.vp_policies).jwtVcJson.any { it.id == "jwt_vc_json/holder-binding" })
+            }
 
             // View created session
             val info1 = testAndReturn("View created session") {
@@ -326,7 +345,8 @@ class W3CVerifier2IntegrationTest {
                     presentationRequestUrl = bootstrapUrl!!,
                     selectCredentialsForQuery = selectCallback,
                     holderPoliciesToRun = null,
-                    runPolicies = null
+                    runPolicies = null,
+                    transactionDataTypeRegistry = TransactionDataTypeRegistry(emptySet()),
                 )
             }
 
@@ -353,6 +373,16 @@ class W3CVerifier2IntegrationTest {
             test("Check Verification Session after presentation") {
                 assertTrue { info2.attempted }
                 assertTrue { info2.status == Verification2Session.VerificationSessionStatus.SUCCESSFUL }
+                for (queryId in listOf("openbadge", "universitydegree")) {
+                    assertTrue(assertNotNull(info2.presentationValidationResults).getValue(queryId)
+                        .getValue("jwt_vc_json/holder-binding").success)
+                }
+                assertEquals(HttpStatusCode.BadRequest, http.get("/verification-session/$sessionId/request").status)
+                assertEquals(HttpStatusCode.Conflict, http.post("/verification-session/$sessionId/response") {
+                    contentType(ContentType.Application.FormUrlEncoded)
+                    setBody("error=access_denied&state=${info2.authorizationRequest.state}")
+                }.status)
+
 
                 assertNotNull(info2.presentedCredentials)
                 assertEquals(2, info2.presentedCredentials!!.size)
@@ -364,7 +394,26 @@ class W3CVerifier2IntegrationTest {
                 assertNotNull(info2.policyResults)
                 assertTrue { info2.policyResults!!.overallSuccess }
                 assertEquals(2, info2.policyResults!!.vcPolicies.size)
+                assertEquals(
+                    setOf("openbadge", "universitydegree"),
+                    info2.policyResults!!.vcPolicies.map { it.queryId }.toSet()
+                )
+                assertEquals(
+                    setOf(0),
+                    info2.policyResults!!.vcPolicies.map { it.credentialIndex }.toSet()
+                )
             }
+
+            test("Emit successful verification callback events") {
+                webhook.assertReceivedInOrder(
+                    sessionId,
+                    Verifier2WebhookRecorder.successfulPresentationEvents,
+                )
+                webhook.assertDoesNotContain(sessionId, SessionEvent.presentation_validation_failed)
+                webhook.assertDoesNotContain(sessionId, SessionEvent.dcql_fulfillment_check_failed)
+                webhook.assertDoesNotContain(sessionId, SessionEvent.wallet_error_response_received)
+            }
+        }
         }
     }
 

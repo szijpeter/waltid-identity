@@ -1,10 +1,10 @@
-@file:OptIn(ExperimentalUuidApi::class)
 
 import id.walt.commons.testing.E2ETest
 import id.walt.crypto.keys.KeyGenerationRequest
 import id.walt.crypto.keys.KeyType
 import id.walt.crypto.utils.UuidUtils.randomUUID
 import id.walt.crypto.utils.UuidUtils.randomUUIDString
+import id.walt.issuer.issuance.openapi.issuerapi.IssuanceExamples
 import id.walt.test.integration.expectSuccess
 import id.walt.verifier.oidc.PresentationSessionInfo
 import id.walt.webwallet.db.models.AccountWalletListing
@@ -20,10 +20,10 @@ import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.server.util.*
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.jupiter.api.Assertions.assertTrue
-import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
 class PresentationDefinitionPolicyTests(private val e2e: E2ETest) {
@@ -1280,16 +1280,7 @@ class PresentationDefinitionPolicyTests(private val e2e: E2ETest) {
 
         val identityCredential = """
         {
-          "issuerKey": {
-            "type": "jwk",
-            "jwk": {
-              "kty": "EC",
-              "d": "KJ4k3Vcl5Sj9Mfq4rrNXBm2MoPoY3_Ak_PIR_EgsFhQ",
-              "crv": "P-256",
-              "x": "G0RINBiF-oQUD3d5DGnegQuXenI29JDaMGoMvioKRBM",
-              "y": "ed3eFGs2pEtrp7vAZ7BLcbrUtpKkYWAT2JPUQK4lN4E"
-            }
-          },
+          "issuerKey": ${IssuanceExamples.ISSUER_KEY},
           "credentialConfigurationId": "identity_credential_vc+sd-jwt",
           "credentialData": {
             "given_name": "John",
@@ -1326,12 +1317,8 @@ class PresentationDefinitionPolicyTests(private val e2e: E2ETest) {
             "decoys": 0
           },
           "authenticationMethod": "PRE_AUTHORIZED",
-          "x5Chain": [
-            "-----BEGIN CERTIFICATE-----\nMIIBeTCCAR8CFHrWgrGl5KdefSvRQhR+aoqdf48+MAoGCCqGSM49BAMCMBcxFTATBgNVBAMMDE1ET0MgUk9PVCBDQTAgFw0yNTA1MTQxNDA4MDlaGA8yMDc1MDUwMjE0MDgwOVowZTELMAkGA1UEBhMCQVQxDzANBgNVBAgMBlZpZW5uYTEPMA0GA1UEBwwGVmllbm5hMRAwDgYDVQQKDAd3YWx0LmlkMRAwDgYDVQQLDAd3YWx0LmlkMRAwDgYDVQQDDAd3YWx0LmlzMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEG0RINBiF+oQUD3d5DGnegQuXenI29JDaMGoMvioKRBN53d4UazakS2unu8BnsEtxutS2kqRhYBPYk9RAriU3gTAKBggqhkjOPQQDAgNIADBFAiAOMwM7hH7q9Di+mT6qCi4LvB+kH8OxMheIrZ2eRPxtDQIhALHzTxwvN8Udt0Z2Cpo8JBihqacfeXkIxVAO8XkxmXhB\n-----END CERTIFICATE-----"
-          ],
-          "trustedRootCAs": [
-            "-----BEGIN CERTIFICATE-----\nMIIBZTCCAQugAwIBAgII2x50/ui7K2wwCgYIKoZIzj0EAwIwFzEVMBMGA1UEAwwMTURPQyBST09UIENBMCAXDTI1MDUxNDE0MDI1M1oYDzIwNzUwNTAyMTQwMjUzWjAXMRUwEwYDVQQDDAxNRE9DIFJPT1QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARY/Swb4KSMi1n0p8zewsX6ssZvwdgJ+eWwgf81YmOJeRPHnuvIMth9NTpBdi6RUodKrowR5u9A+pMlPVuVn/F4oz8wPTAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUxaGwGuK+ZbdzYNqADTyJ/gqLRwkwCgYIKoZIzj0EAwIDSAAwRQIhAOEYhbDYF/1kgDgy4anwZfoULmwt4vt08U6EU2AjXI09AiACCM7m3FnO7bc+xYQRT+WBkZXe/Om4bVmlIK+av+SkCA==\n-----END CERTIFICATE-----\n"
-          ]
+          "x5Chain": ${Json.encodeToString(listOf(IssuanceExamples.ISSUER_CERT))},
+          "trustedRootCAs": ${Json.encodeToString(listOf(IssuanceExamples.ROOT_CA_CERT))}
         }
     """.trimIndent()
 

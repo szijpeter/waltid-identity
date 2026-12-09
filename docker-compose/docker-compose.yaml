@@ -1,54 +1,21 @@
 services:
-  wallet-api:
-    image: ${IMAGE_PREFIX}waltid/wallet-api:${VERSION_TAG:-latest}
+  issuer-api2:
+    image: ${IMAGE_PREFIX}waltid/issuer-api2:${VERSION_TAG:-latest}
     profiles:
       - services
       - identity
       - all
     pull_policy: missing
     depends_on:
-      postgres:
-        condition: service_healthy
-      caddy:
-        condition: service_started
+      - caddy
     env_file:
       - .env
+    environment:
+      - KEYCLOAK_CLIENT_SECRET
     extra_hosts:
       - "$SERVICE_HOST:host-gateway"
-      - "waltid.enterprise.localhost:host-gateway"
     volumes:
-      - ./wallet-api/config:/waltid-wallet-api/config
-      - ./wallet-api/data:/waltid-wallet-api/data
-
-  issuer-api:
-    image: ${IMAGE_PREFIX}waltid/issuer-api:${VERSION_TAG:-latest}
-    profiles:
-      - services
-      - identity
-      - all
-    pull_policy: missing
-    depends_on:
-      - caddy
-    env_file:
-      - .env
-    volumes:
-      - ./issuer-api/config:/waltid-issuer-api/config
-
-  verifier-api:
-    image: ${IMAGE_PREFIX}waltid/verifier-api:${VERSION_TAG:-latest}
-    profiles:
-      - services
-      - identity
-      - all
-    pull_policy: missing
-    depends_on:
-      - caddy
-    env_file:
-      - .env
-    volumes:
-      - ./verifier-api/config:/waltid-verifier-api/config
-    environment:
-      OPA_SERVER_URL: "http://opa-server:8181"
+      - ./issuer-api2/config:/waltid-issuer-api2/config
 
   verifier-api2:
     image: ${IMAGE_PREFIX}waltid/verifier-api2:${VERSION_TAG:-latest}
@@ -61,12 +28,31 @@ services:
       - caddy
     env_file:
       - .env
+    extra_hosts:
+      - "$SERVICE_HOST:host-gateway"
     volumes:
       - ./verifier-api2/config:/waltid-verifier-api2/config
 
+  wallet-api2:
+    image: ${IMAGE_PREFIX}waltid/wallet-api2:${VERSION_TAG:-latest}
+    profiles:
+      - services
+      - identity
+      - all
+    pull_policy: missing
+    depends_on:
+      caddy:
+        condition: service_started
+    env_file:
+      - .env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./wallet-api2/config:/waltid-wallet-api2/config
+      - ./wallet-api2/data:/waltid-wallet-api2/data
 
-  waltid-demo-wallet:
-    image: ${IMAGE_PREFIX}waltid/waltid-demo-wallet:${VERSION_TAG:-latest}
+  web-portal2:
+    image: ${IMAGE_PREFIX}waltid/portal2:${VERSION_TAG:-latest}
     profiles:
       - apps
       - identity
@@ -74,17 +60,35 @@ services:
     pull_policy: missing
     build:
       context: ../
-      dockerfile: waltid-applications/waltid-web-wallet/apps/waltid-demo-wallet/Dockerfile
+      dockerfile: waltid-applications/waltid-web-portal2/Dockerfile
     depends_on:
-      - wallet-api
-      - caddy
+      # The api2 services are not part of the apps profile, so they may not be enabled
+      issuer-api2:
+        condition: service_started
+        required: false
+      verifier-api2:
+        condition: service_started
+        required: false
+      caddy:
+        condition: service_started
     environment:
-      NUXT_PUBLIC_ISSUER_CALLBACK_URL: "http://$SERVICE_HOST:$DEMO_WALLET_FRONTEND_PORT"
-      NUXT_PUBLIC_DEV_WALLET_URL: "http://$SERVICE_HOST:$DEV_WALLET_FRONTEND_PORT"
-      PORT: $DEMO_WALLET_FRONTEND_PORT
+      NUXT_PUBLIC_ISSUER_BASE: "http://$PUBLIC_SERVICE_HOST:$ISSUER_API2_PORT"
+      NUXT_PUBLIC_VERIFIER_BASE: "http://$PUBLIC_SERVICE_HOST:$VERIFIER_API2_PORT"
+      # Server routes must not use the public host. Inside this container that
+      # address is Portal2 itself, so issuer metadata and offer calls fail.
+      NUXT_ISSUER_PROXY_TARGET: "http://caddy:$ISSUER_API2_PORT"
+      NUXT_VERIFIER_PROXY_TARGET: "http://caddy:$VERIFIER_API2_PORT"
+      NUXT_PUBLIC_WALLET_URL: "http://$PUBLIC_SERVICE_HOST:$WALLET_DEMO_COMPOSE_WEB_PORT"
+      NUXT_ES_BASE_URL: "${WEB_PORTAL2_ES_BASE_URL:-}"
+      NUXT_ES_EMAIL: "${WEB_PORTAL2_ES_EMAIL:-}"
+      NUXT_ES_PASSWORD: "${WEB_PORTAL2_ES_PASSWORD:-}"
+      NUXT_ES_EUDI_REF_ISSUER_TARGET: "${WEB_PORTAL2_ES_EUDI_REF_ISSUER_TARGET:-}"
+      NUXT_ES_FRANCE_IDENTITE_ISSUER_TARGET: "${WEB_PORTAL2_ES_FRANCE_IDENTITE_ISSUER_TARGET:-}"
+      NUXT_ES_DYOU_ISSUER_TARGET: "${WEB_PORTAL2_ES_DYOU_ISSUER_TARGET:-}"
+      PORT: $WEB_PORTAL2_PORT
 
-  waltid-dev-wallet:
-    image: ${IMAGE_PREFIX}waltid/waltid-dev-wallet:${VERSION_TAG:-latest}
+  wallet-demo-compose-web:
+    image: ${IMAGE_PREFIX}waltid/wallet-demo-compose-web:${VERSION_TAG:-latest}
     profiles:
       - apps
       - identity
@@ -92,40 +96,28 @@ services:
     pull_policy: missing
     build:
       context: ../
-      dockerfile: waltid-applications/waltid-web-wallet/apps/waltid-dev-wallet/Dockerfile
+      dockerfile: waltid-applications/waltid-wallet-demo-compose/webApp/Dockerfile
     depends_on:
-      - wallet-api
-      - caddy
+      wallet-api2:
+        condition: service_started
+        required: false
+      caddy:
+        condition: service_started
     environment:
-      NUXT_PUBLIC_ISSUER_CALLBACK_URL: "http://$SERVICE_HOST:$DEV_WALLET_FRONTEND_PORT"
-      NUXT_PUBLIC_DEMO_WALLET_URL: "http://$SERVICE_HOST:$DEMO_WALLET_FRONTEND_PORT"
-      PORT: $DEV_WALLET_FRONTEND_PORT
-
-  web-portal:
-    image: ${IMAGE_PREFIX}waltid/portal:${VERSION_TAG:-latest}
-    profiles:
-      - apps
-      - identity
-      - all
-    pull_policy: missing
-    build:
-      context: ../
-      dockerfile: waltid-applications/waltid-web-portal/Dockerfile
-    depends_on:
-      - caddy
-    environment:
-      NEXT_PUBLIC_VC_REPO: "http://$SERVICE_HOST:$VC_REPO_PORT"
-      NEXT_PUBLIC_ISSUER: "http://$SERVICE_HOST:$ISSUER_API_PORT"
-      NEXT_PUBLIC_VERIFIER: "http://$SERVICE_HOST:$VERIFIER_API_PORT"
-      NEXT_PUBLIC_WALLET: "http://$SERVICE_HOST:$DEMO_WALLET_FRONTEND_PORT"
-      PORT: $WEB_PORTAL_PORT
+      WALLET_API2_PUBLIC_URL: "http://$PUBLIC_SERVICE_HOST:$WALLET_API2_PORT"
+      WALLET_BRAND_APP_TITLE: "$WALLET_BRAND_APP_TITLE"
+      WALLET_BRAND_PRIMARY: "$WALLET_BRAND_PRIMARY"
+      WALLET_BRAND_ON_PRIMARY: "$WALLET_BRAND_ON_PRIMARY"
+      WALLET_BRAND_SECONDARY: "$WALLET_BRAND_SECONDARY"
+      WALLET_BRAND_ON_SECONDARY: "$WALLET_BRAND_ON_SECONDARY"
+      WALLET_BRAND_PRIMARY_CONTAINER: "$WALLET_BRAND_PRIMARY_CONTAINER"
+      WALLET_BRAND_ON_PRIMARY_CONTAINER: "$WALLET_BRAND_ON_PRIMARY_CONTAINER"
 
   vc-repo:
     platform: linux/amd64
     image: ${IMAGE_PREFIX}waltid/vc-repository:${VERSION_VC_REPO:-latest}
     profiles:
       - services
-      - identity
       - all
     pull_policy: missing
     build:
@@ -231,18 +223,8 @@ services:
       - NET_ADMIN
     ports:
 
-      - target: "$WALLET_BACKEND_PORT"
-        published: $WALLET_BACKEND_PORT # wallet-api
-        protocol: tcp
-        mode: host
-
-      - target: "$ISSUER_API_PORT"
-        published: $ISSUER_API_PORT # issuer-api
-        protocol: tcp
-        mode: host
-
-      - target: "$VERIFIER_API_PORT"
-        published: $VERIFIER_API_PORT # verifier-api
+      - target: "$ISSUER_API2_PORT"
+        published: $ISSUER_API2_PORT # issuer-api2
         protocol: tcp
         mode: host
 
@@ -251,18 +233,18 @@ services:
         protocol: tcp
         mode: host
 
-      - target: "$DEMO_WALLET_FRONTEND_PORT"
-        published: $DEMO_WALLET_FRONTEND_PORT # waltid-demo-wallet
+      - target: "$WALLET_API2_PORT"
+        published: $WALLET_API2_PORT # wallet-api2
         protocol: tcp
         mode: host
 
-      - target: "$DEV_WALLET_FRONTEND_PORT"
-        published: $DEV_WALLET_FRONTEND_PORT # waltid-dev-wallet
+      - target: "$WEB_PORTAL2_PORT"
+        published: $WEB_PORTAL2_PORT # web-portal2
         protocol: tcp
         mode: host
 
-      - target: "$WEB_PORTAL_PORT"
-        published: $WEB_PORTAL_PORT # web-portal
+      - target: "$WALLET_DEMO_COMPOSE_WEB_PORT"
+        published: $WALLET_DEMO_COMPOSE_WEB_PORT # wallet-demo-compose-web
         protocol: tcp
         mode: host
 

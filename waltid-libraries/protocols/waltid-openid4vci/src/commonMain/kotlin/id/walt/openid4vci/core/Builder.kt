@@ -1,13 +1,19 @@
 package id.walt.openid4vci.core
 
 import id.walt.openid4vci.handlers.credential.SdJwtVcCredentialHandler
+import id.walt.openid4vci.handlers.credential.MdocCredentialHandler
 import id.walt.openid4vci.handlers.credential.W3cJwtVcCredentialHandler
 import id.walt.openid4vci.handlers.granttypes.authorizationcode.AuthorizationCodeAuthorizationEndpoint
 import id.walt.openid4vci.handlers.granttypes.authorizationcode.AuthorizationCodeTokenEndpoint
 import id.walt.openid4vci.handlers.granttypes.preauthorizedcode.PreAuthorizedCodeTokenEndpoint
+import id.walt.openid4vci.handlers.par.PushedAuthorizationRequestEndpointHandler
+import id.walt.openid4vci.handlers.granttypes.refreshtoken.RefreshTokenTokenEndpoint
 import id.walt.openid4vci.GrantType
 import id.walt.openid4vci.CredentialFormat
+import id.walt.openid4vci.clientauth.ClientAuthenticationEndpoint
+import id.walt.openid4vci.clientauth.ClientAuthenticationMethods
 import id.walt.openid4vci.validation.DefaultAuthorizationRequestValidator
+import id.walt.openid4vci.pkce.PkceService
 
 /**
  * Entry point for consumers to obtain the OAuth provider.
@@ -46,19 +52,33 @@ fun buildOAuth2Provider(
     config: OAuth2ProviderConfig,
     includeAuthorizationCodeDefaultHandlers: Boolean = true,
     includePreAuthorizedCodeDefaultHandlers: Boolean = true,
+    includeRefreshTokenDefaultHandlers: Boolean = true,
+    includePushedAuthorizationDefaultHandlers: Boolean = true,
     includeCredentialDefaultHandlers: Boolean = true,
+    includeClientAttestationDefaultMethod: Boolean = true,
 ): OAuth2Provider {
     val resolvedConfig = applyIssuerStateValidator(config)
+    val pkceService = PkceService(resolvedConfig.pkceServiceConfig)
     registerDefaultGrantTypeHandlers(
         config = resolvedConfig,
+        pkceService = pkceService,
         includeAuthorizationCodeDefaultHandlers = includeAuthorizationCodeDefaultHandlers,
         includePreAuthorizedCodeDefaultHandlers = includePreAuthorizedCodeDefaultHandlers,
+        includeRefreshTokenDefaultHandlers = includeRefreshTokenDefaultHandlers,
+    )
+    registerDefaultPushedAuthorizationHandlers(
+        config = resolvedConfig,
+        includePushedAuthorizationDefaultHandlers = includePushedAuthorizationDefaultHandlers,
     )
     registerDefaultCredentialHandlers(
         config = resolvedConfig,
         includeCredentialDefaultHandlers = includeCredentialDefaultHandlers,
     )
-    return DefaultOAuth2Provider(resolvedConfig)
+    val clientAuthConfig = registerDefaultClientAuthenticationMethods(
+        config = resolvedConfig,
+        includeClientAttestationDefaultMethod = includeClientAttestationDefaultMethod,
+    )
+    return DefaultOAuth2Provider(clientAuthConfig, pkceService)
 }
 
 private fun applyIssuerStateValidator(config: OAuth2ProviderConfig): OAuth2ProviderConfig =
@@ -77,18 +97,26 @@ private fun applyIssuerStateValidator(config: OAuth2ProviderConfig): OAuth2Provi
 
 private fun registerDefaultGrantTypeHandlers(
     config: OAuth2ProviderConfig,
+    pkceService: PkceService,
     includeAuthorizationCodeDefaultHandlers: Boolean,
     includePreAuthorizedCodeDefaultHandlers: Boolean,
+    includeRefreshTokenDefaultHandlers: Boolean,
 ) {
     if (includeAuthorizationCodeDefaultHandlers) {
         val authorizationCodeAuthorizationEndpointHandler = AuthorizationCodeAuthorizationEndpoint(
             codeRepository = config.authorizationCodeRepository,
+            codeConfig = config.authorizationCodeConfig,
+            pkceService = pkceService,
         )
         config.authorizationEndpointHandlers.append(authorizationCodeAuthorizationEndpointHandler)
 
         val authorizationCodeTokenEndpointHandler = AuthorizationCodeTokenEndpoint(
             codeRepository = config.authorizationCodeRepository,
-            tokenService = config.accessTokenService,
+            codeConfig = config.authorizationCodeConfig,
+            pkceService = pkceService,
+            accessTokenIssuer = config.accessTokenIssuer,
+            refreshTokenRepository = config.refreshTokenRepository,
+            refreshTokenIssuer = config.refreshTokenIssuer,
         )
 
         config.tokenEndpointHandlers.appendForGrant(
@@ -100,12 +128,53 @@ private fun registerDefaultGrantTypeHandlers(
     if (includePreAuthorizedCodeDefaultHandlers) {
         val preAuthorizedTokenHandler = PreAuthorizedCodeTokenEndpoint(
             codeRepository = config.preAuthorizedCodeRepository,
-            tokenService = config.accessTokenService,
+            accessTokenIssuer = config.accessTokenIssuer,
+            refreshTokenRepository = config.refreshTokenRepository,
+            refreshTokenIssuer = config.refreshTokenIssuer,
         )
         config.tokenEndpointHandlers.appendForGrant(
             grantType = GrantType.PreAuthorizedCode,
             handler = preAuthorizedTokenHandler,
         )
+    }
+
+    if (includeRefreshTokenDefaultHandlers) {
+        val refreshTokenHandler = RefreshTokenTokenEndpoint(
+            refreshTokenRepository = config.refreshTokenRepository,
+            accessTokenIssuer = config.accessTokenIssuer,
+            refreshTokenIssuer = config.refreshTokenIssuer,
+            refreshTokenVerifier = config.refreshTokenVerifier,
+        )
+        config.tokenEndpointHandlers.appendForGrant(
+            grantType = GrantType.RefreshToken,
+            handler = refreshTokenHandler,
+        )
+    }
+}
+
+private fun registerDefaultPushedAuthorizationHandlers(
+    config: OAuth2ProviderConfig,
+    includePushedAuthorizationDefaultHandlers: Boolean,
+) {
+    val pushedAuthorizationConfig = config.pushedAuthorizationConfig
+    check(pushedAuthorizationConfig != null || config.pushedAuthorizationEndpointHandlers.count() == 0) {
+        "PAR endpoint handlers require pushedAuthorizationConfig"
+    }
+
+    if (pushedAuthorizationConfig == null) return
+
+    if (includePushedAuthorizationDefaultHandlers) {
+        config.pushedAuthorizationEndpointHandlers.append(
+            PushedAuthorizationRequestEndpointHandler(
+                parRepository = pushedAuthorizationConfig.repository,
+                requestUriPrefix = pushedAuthorizationConfig.requestUriPrefix,
+                requestLifetimeSeconds = pushedAuthorizationConfig.lifetimeSeconds,
+            )
+        )
+    }
+
+    check(config.pushedAuthorizationEndpointHandlers.count() > 0) {
+        "PAR is configured but no pushed authorization endpoint handler is registered"
     }
 }
 
@@ -128,4 +197,45 @@ private fun registerDefaultCredentialHandlers(
     if (config.credentialEndpointHandlers.get(jwtVcFormat) == null) {
         config.credentialEndpointHandlers.register(jwtVcFormat, W3cJwtVcCredentialHandler())
     }
+
+    val mdocFormat = CredentialFormat.MSO_MDOC
+    if (config.credentialEndpointHandlers.get(mdocFormat) == null) {
+        config.credentialEndpointHandlers.register(mdocFormat, MdocCredentialHandler())
+    }
+}
+
+private fun registerDefaultClientAuthenticationMethods(
+    config: OAuth2ProviderConfig,
+    includeClientAttestationDefaultMethod: Boolean,
+): OAuth2ProviderConfig {
+    if (config.clientAuthenticationServiceResolver != null) {
+        return config
+    }
+
+    val clientAttestationConfig = config.clientAttestationConfig
+    if (!includeClientAttestationDefaultMethod || clientAttestationConfig == null) {
+        return config
+    }
+
+    val serviceConfig = config.clientAuthenticationServiceConfig
+    val hasAttestationMethod = serviceConfig.methods
+        .any { it.name == ClientAuthenticationMethods.ATTEST_JWT_CLIENT_AUTH }
+    val serviceConfigWithMethod =
+        if (hasAttestationMethod) {
+            serviceConfig
+        } else {
+            serviceConfig.withMethod(clientAttestationConfig.toAuthenticationMethod())
+        }
+
+    val supportedMethods = serviceConfigWithMethod.methods.map { it.name }.toSet()
+    val serviceConfigWithEndpointDefaults = serviceConfigWithMethod.withDefaultMethodsByEndpoint(
+        mapOf(
+            ClientAuthenticationEndpoint.PUSHED_AUTHORIZATION to supportedMethods,
+            ClientAuthenticationEndpoint.TOKEN to supportedMethods,
+        ),
+    )
+
+    return config.copy(
+        clientAuthenticationServiceConfig = serviceConfigWithEndpointDefaults,
+    )
 }

@@ -4,6 +4,7 @@ import id.walt.dcql.models.meta.MsoMdocMeta
 import id.walt.dcql.models.meta.SdJwtVcMeta
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * Represents the top-level DCQL query structure.
@@ -24,6 +25,14 @@ data class DcqlQuery(
         if (credentials.any { it.id.isEmpty() }) {
             throw IllegalArgumentException("Requested dcql query: credential has empty id")
         }
+        credentials.forEach { credential ->
+            require(isValidIdentifier(credential.id)) {
+                "Requested dcql query: credential id '${credential.id}' must consist of alphanumeric, underscore, or hyphen characters"
+            }
+        }
+        if (credentials.map { it.id }.distinct().size != credentials.size) {
+            throw IllegalArgumentException("Requested dcql query: credential IDs must be unique")
+        }
 
         /* // See OSS #1270
         if (credentials.any { it.meta == NoMeta }) {
@@ -33,6 +42,72 @@ data class DcqlQuery(
         if (credentials.any { it.claims != null && it.claims.isEmpty() }) {
             throw IllegalArgumentException("Requested dcql query: claims was set, but has no elements")
         }
+
+        credentials.forEach { credential ->
+            val claims = credential.claims.orEmpty()
+            val claimIds = claims.mapNotNull { it.id }
+            claimIds.forEach { claimId ->
+                require(isValidIdentifier(claimId)) {
+                    "Requested dcql query: claim id '$claimId' must consist of alphanumeric, underscore, or hyphen characters"
+                }
+            }
+            require(claimIds.distinct().size == claimIds.size) {
+                "Requested dcql query: claim IDs must be unique"
+            }
+            if (credential.claimSets != null && credential.claimSets.isEmpty()) {
+                throw IllegalArgumentException("Requested dcql query: claim_sets was set, but has no elements")
+            }
+            credential.claimSets?.forEach { claimSet ->
+                require(claimSet.isNotEmpty()) {
+                    "Requested dcql query: claim-set alternatives must not be empty"
+                }
+                require(claimSet.distinct().size == claimSet.size) {
+                    "Requested dcql query: claim-set alternatives must not contain duplicate claim IDs"
+                }
+                require(claimSet.all { it in claimIds }) {
+                    "Requested dcql query: claim-set references an unknown claim ID"
+                }
+            }
+            credential.claimSets?.let { claimSets ->
+                require(claimSets.map { it.toSet() }.distinct().size == claimSets.size) {
+                    "Requested dcql query: claim-set alternatives must not be duplicated independent of order"
+                }
+            }
+        }
+
+        credentialSets?.let { sets ->
+            if (sets.isEmpty()) {
+                throw IllegalArgumentException("Requested dcql query: credential_sets was set, but has no elements")
+            }
+            val credentialIds = credentials.map { it.id }.toSet()
+            sets.forEach { set ->
+                require(set.options.flatten().all { it in credentialIds }) {
+                    "Requested dcql query: credential set references an unknown credential ID"
+                }
+            }
+        }
+
+        credentials.filter { it.format == CredentialFormat.MSO_MDOC }
+            .flatMap { it.claims.orEmpty() }
+            .forEach { claim ->
+                require(claim.path.size == 2) {
+                    "mso_mdoc Claims Query path must contain exactly namespace and data element identifier"
+                }
+                require(claim.path.all { it is JsonPrimitive && it.isString }) {
+                    "mso_mdoc Claims Query path elements must be strings"
+                }
+            }
+    }
+
+    companion object {
+        /**
+         * OpenID4VP §6.1 / §6.3: credential and claim identifiers are non-empty
+         * strings of alphanumeric characters, `_`, or `-`.
+         */
+        val IDENTIFIER_PATTERN = Regex("^[A-Za-z0-9_-]+$")
+
+        fun isValidIdentifier(id: String): Boolean =
+            id.isNotEmpty() && IDENTIFIER_PATTERN.matches(id)
     }
 
     object DcqlQueryExamples {
@@ -67,9 +142,9 @@ data class DcqlQuery(
                     format = CredentialFormat.MSO_MDOC,
                     meta = MsoMdocMeta("org.iso.23220.photoid.1"),
                     claims = listOf(
-                        ClaimsQuery(id = "given_name", pathStrings = listOf("org.iso.18013.5.1", "given_name")),
-                        ClaimsQuery(id = "family_name", pathStrings = listOf("org.iso.18013.5.1", "family_name")),
-                        ClaimsQuery(id = "portrait", pathStrings = listOf("org.iso.18013.5.1", "portrait"))
+                        ClaimsQuery(id = "given_name", pathStrings = listOf("org.iso.23220.photoid.1", "given_name")),
+                        ClaimsQuery(id = "family_name", pathStrings = listOf("org.iso.23220.photoid.1", "family_name")),
+                        ClaimsQuery(id = "portrait", pathStrings = listOf("org.iso.23220.photoid.1", "portrait"))
                     )
                 ),
                 CredentialQuery(
@@ -77,8 +152,8 @@ data class DcqlQuery(
                     format = CredentialFormat.MSO_MDOC,
                     meta = MsoMdocMeta("org.iso.23220.photoid.1"),
                     claims = listOf(
-                        ClaimsQuery(id = "resident_address", pathStrings = listOf("org.iso.18013.5.1", "resident_address")),
-                        ClaimsQuery(id = "resident_country", pathStrings = listOf("org.iso.18013.5.1", "resident_country"))
+                        ClaimsQuery(id = "resident_address", pathStrings = listOf("org.iso.23220.photoid.1", "resident_address")),
+                        ClaimsQuery(id = "resident_country", pathStrings = listOf("org.iso.23220.photoid.1", "resident_country"))
                     )
                 )
             ),
@@ -116,27 +191,73 @@ data class DcqlQuery(
             )
         )
 
-        val EXAMPLE_ISO_PID = DcqlQuery(
+        val EXAMPLE_EUDI_PID = DcqlQuery(
             credentials = listOf(
                 CredentialQuery(
                     id = "pid",
                     format = CredentialFormat.MSO_MDOC,
                     meta = MsoMdocMeta("eu.europa.ec.eudi.pid.1"),
                     claims = listOf(
-                        ClaimsQuery(pathStrings = listOf("org.iso.18013.5.1", "family_name")),
-                        ClaimsQuery(pathStrings = listOf("org.iso.18013.5.1", "given_name")),
-                        ClaimsQuery(pathStrings = listOf("org.iso.18013.5.1", "birth_date")),
-                        ClaimsQuery(pathStrings = listOf("org.iso.18013.5.1", "age_birth_year")),
-                        ClaimsQuery(pathStrings = listOf("org.iso.18013.5.1", "age_over_18")),
-                        ClaimsQuery(pathStrings = listOf("org.iso.18013.5.1", "age_over_21")),
-                        ClaimsQuery(pathStrings = listOf("org.iso.18013.5.1", "family_name_birth")),
-                        ClaimsQuery(pathStrings = listOf("org.iso.18013.5.1", "given_name_birth")),
-                        ClaimsQuery(pathStrings = listOf("org.iso.18013.5.1", "birth_place")),
-                        ClaimsQuery(pathStrings = listOf("org.iso.18013.5.1", "birth_country")),
-                        ClaimsQuery(pathStrings = listOf("org.iso.18013.5.1", "issuance_date")),
-                        ClaimsQuery(pathStrings = listOf("org.iso.18013.5.1", "expiry_date")),
-                        ClaimsQuery(pathStrings = listOf("org.iso.18013.5.1", "issuing_authority")),
-                        ClaimsQuery(pathStrings = listOf("org.iso.18013.5.1", "issuing_country")),
+                        ClaimsQuery(pathStrings = listOf("eu.europa.ec.eudi.pid.1", "family_name")),
+                        ClaimsQuery(pathStrings = listOf("eu.europa.ec.eudi.pid.1", "given_name")),
+                        ClaimsQuery(pathStrings = listOf("eu.europa.ec.eudi.pid.1", "birth_date")),
+                        ClaimsQuery(pathStrings = listOf("eu.europa.ec.eudi.pid.1", "age_birth_year")),
+                        ClaimsQuery(pathStrings = listOf("eu.europa.ec.eudi.pid.1", "age_over_18")),
+                        ClaimsQuery(pathStrings = listOf("eu.europa.ec.eudi.pid.1", "age_over_21")),
+                        ClaimsQuery(pathStrings = listOf("eu.europa.ec.eudi.pid.1", "family_name_birth")),
+                        ClaimsQuery(pathStrings = listOf("eu.europa.ec.eudi.pid.1", "given_name_birth")),
+                        ClaimsQuery(pathStrings = listOf("eu.europa.ec.eudi.pid.1", "birth_place")),
+                        ClaimsQuery(pathStrings = listOf("eu.europa.ec.eudi.pid.1", "birth_country")),
+                        ClaimsQuery(pathStrings = listOf("eu.europa.ec.eudi.pid.1", "issuance_date")),
+                        ClaimsQuery(pathStrings = listOf("eu.europa.ec.eudi.pid.1", "expiry_date")),
+                        ClaimsQuery(pathStrings = listOf("eu.europa.ec.eudi.pid.1", "issuing_authority")),
+                        ClaimsQuery(pathStrings = listOf("eu.europa.ec.eudi.pid.1", "issuing_country")),
+                    )
+                )
+            )
+        )
+
+        /**
+         * Requests the same PID attributes from either an SD-JWT VC PID or an ISO mdoc PID.
+         * The wallet satisfies the credential set with exactly one of the two options.
+         */
+        val EXAMPLE_SDJWT_OR_ISO_PID = DcqlQuery(
+            credentials = listOf(
+                CredentialQuery(
+                    id = "sdjwt_pid",
+                    format = CredentialFormat.DC_SD_JWT,
+                    meta = SdJwtVcMeta(
+                        vctValues = listOf(
+                            "eu.europa.ec.eudi.pid.1",
+                            "urn:eudi:pid:1",
+                        )
+                    ),
+                    claims = listOf(
+                        ClaimsQuery(id = "family_name", pathStrings = listOf("family_name")),
+                        ClaimsQuery(id = "given_name", pathStrings = listOf("given_name")),
+                        ClaimsQuery(id = "birth_date", pathStrings = listOf("birth_date")),
+                        ClaimsQuery(id = "age_over_18", pathStrings = listOf("age_over_18")),
+                        ClaimsQuery(id = "issuing_country", pathStrings = listOf("issuing_country")),
+                    )
+                ),
+                CredentialQuery(
+                    id = "iso_pid",
+                    format = CredentialFormat.MSO_MDOC,
+                    meta = MsoMdocMeta("eu.europa.ec.eudi.pid.1"),
+                    claims = listOf(
+                        ClaimsQuery(id = "family_name", pathStrings = listOf("eu.europa.ec.eudi.pid.1", "family_name")),
+                        ClaimsQuery(id = "given_name", pathStrings = listOf("eu.europa.ec.eudi.pid.1", "given_name")),
+                        ClaimsQuery(id = "birth_date", pathStrings = listOf("eu.europa.ec.eudi.pid.1", "birth_date")),
+                        ClaimsQuery(id = "age_over_18", pathStrings = listOf("eu.europa.ec.eudi.pid.1", "age_over_18")),
+                        ClaimsQuery(id = "issuing_country", pathStrings = listOf("eu.europa.ec.eudi.pid.1", "issuing_country")),
+                    )
+                ),
+            ),
+            credentialSets = listOf(
+                CredentialSetQuery(
+                    options = listOf(
+                        listOf("sdjwt_pid"),
+                        listOf("iso_pid"),
                     )
                 )
             )

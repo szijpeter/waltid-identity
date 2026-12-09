@@ -1,6 +1,7 @@
 @file:OptIn(ExperimentalKotlinGradlePluginApi::class)
 
 import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
+import org.gradle.jvm.application.tasks.CreateStartScripts
 
 plugins {
     id("waltid.multiplatform.library.jvm")
@@ -9,6 +10,10 @@ plugins {
 group = "id.walt.cli"
 
 kotlin {
+    compilerOptions {
+        allWarningsAsErrors.set(true)
+    }
+
     jvm {
         binaries {
             executable {
@@ -23,12 +28,15 @@ kotlin {
 
     sourceSets {
         commonMain.dependencies {
-            api(project(":waltid-libraries:crypto:waltid-crypto"))
+            api(project(":waltid-libraries:crypto:waltid-crypto2"))
+            api(project(":waltid-libraries:crypto:waltid-jose"))
             api(project(":waltid-libraries:waltid-did"))
+            api(project(":waltid-libraries:credentials:waltid-digital-credentials"))
             api(project(":waltid-libraries:credentials:waltid-w3c-credentials"))
-            api(project(":waltid-libraries:credentials:waltid-verification-policies"))
-            api(project(":waltid-libraries:sdjwt:waltid-sdjwt"))
-            api(project(":waltid-libraries:protocols:waltid-openid4vc"))
+            api(project(":waltid-libraries:credentials:waltid-verification-policies2"))
+            api(project(":waltid-libraries:credentials:waltid-verification-policies2-vp"))
+            api(project(":waltid-libraries:credentials:waltid-dcql"))
+            implementation(project(":waltid-libraries:protocols:waltid-openid4vp"))
 
             implementation(identityLibs.kotlinx.serialization.json)
             implementation(identityLibs.kotlinx.datetime)
@@ -36,8 +44,8 @@ kotlin {
             // CLI
             implementation(identityLibs.clikt.core)
             implementation(identityLibs.clikt.markdown)
-            implementation("com.github.ajalt.mordant:mordant:3.0.2")
-            implementation("com.github.ajalt.mordant:mordant-markdown:3.0.2")
+            implementation(identityLibs.mordant)
+            implementation(identityLibs.mordant.markdown)
 
             // Coroutines
             implementation(identityLibs.kotlinx.coroutines.core)
@@ -47,21 +55,18 @@ kotlin {
         }
         commonTest.dependencies {
             implementation(kotlin("test"))
-            implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+            implementation(identityLibs.kotlinx.coroutines.service.test)
         }
         jvmMain.dependencies {
             // Logging
-            implementation("org.slf4j:slf4j-simple:2.0.17")
+            implementation(identityLibs.slf4j.simple)
 
-            // JOSE
-            implementation(identityLibs.nimbus.jose.jwt)
-
-            // BouncyCastle for PEM import
+            // Bouncy Castle provides strict DER inspection and JVM secp256k1.
             implementation(identityLibs.bouncycastle.pkix)
         }
         jvmTest.dependencies {
             implementation(identityLibs.kotlinx.serialization.json)
-            implementation("com.wolpl.clikt-testkit:clikt-testkit:3.0.0")
+            implementation(identityLibs.clikt.testkit)
 
             implementation(identityLibs.junit.jupiter.params)
 
@@ -89,10 +94,32 @@ kotlin {
             implementation(identityLibs.ktor.client.serialization)
             implementation(identityLibs.ktor.client.content.negotiation)
             implementation(identityLibs.ktor.client.json)
-            implementation(identityLibs.ktor.client.okhttp)
+            implementation(identityLibs.ktor.client.cio)
             implementation(identityLibs.ktor.client.logging)
 
         }
 
     }
+}
+
+tasks.withType<CreateStartScripts>().configureEach {
+    doLast {
+        windowsScript.writeText(
+            """@echo off
+setlocal
+set "APP_HOME=%~dp0.."
+if defined JAVA_HOME (
+  set "JAVA_EXE=%JAVA_HOME%\bin\java.exe"
+) else (
+  set "JAVA_EXE=java.exe"
+)
+"%JAVA_EXE%" %JAVA_OPTS% %WALTID_OPTS% -classpath "%APP_HOME%\lib\*" id.walt.cli.MainKt %*
+exit /b %ERRORLEVEL%
+"""
+        )
+    }
+}
+
+tasks.named("jvmTest") {
+    dependsOn("installJvmDist")
 }

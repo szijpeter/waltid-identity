@@ -3,13 +3,14 @@ package id.walt.openid4vci.metadata.issuer
 import id.walt.openid4vci.CredentialFormat
 import id.walt.openid4vci.CryptographicBindingMethod
 import id.walt.openid4vci.metadata.oauth.AuthorizationServerMetadata
-import id.walt.openid4vci.prooftypes.ProofTypeId
+import id.walt.openid4vci.proofs.ProofType
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
 
 class CredentialIssuerMetadataTest {
 
@@ -205,6 +206,31 @@ class CredentialIssuerMetadataTest {
     }
 
     @Test
+    fun `fromBaseUrl derives matching response encryption metadata from request encryption metadata`() {
+        val requestEncryption = CredentialRequestEncryption(
+            jwks = encryptionJwks(),
+            encValuesSupported = setOf("A128GCM"),
+            zipValuesSupported = setOf("DEF"),
+            encryptionRequired = true,
+        )
+
+        val metadata = CredentialIssuerMetadata.fromBaseUrl(
+            baseUrl = "https://issuer.example",
+            credentialConfigurationsSupported = mapOf(
+                "cred-id-1" to CredentialConfiguration(format = CredentialFormat.SD_JWT_VC),
+            ),
+            credentialRequestEncryption = requestEncryption,
+        )
+
+        assertEquals(requestEncryption, metadata.credentialRequestEncryption)
+        val responseEncryption = assertNotNull(metadata.credentialResponseEncryption)
+        assertEquals(setOf("ECDH-ES"), responseEncryption.algValuesSupported)
+        assertEquals(requestEncryption.encValuesSupported, responseEncryption.encValuesSupported)
+        assertEquals(requestEncryption.zipValuesSupported, responseEncryption.zipValuesSupported)
+        assertEquals(requestEncryption.encryptionRequired, responseEncryption.encryptionRequired)
+    }
+
+    @Test
     fun `batch credential issuance requires batch size of at least two`() {
         assertFailsWith<IllegalArgumentException> {
             CredentialIssuerMetadata(
@@ -334,7 +360,7 @@ class CredentialIssuerMetadataTest {
             ),
             cryptographicBindingMethodsSupported = setOf(CryptographicBindingMethod.Jwk),
             proofTypesSupported = mapOf(
-                ProofTypeId.JWT.value to ProofType(proofSigningAlgValuesSupported = setOf("ES256")),
+                ProofType.JWT.value to ProofTypeMetadata(proofSigningAlgValuesSupported = setOf("ES256")),
             ),
             credentialMetadata = CredentialMetadata(
                 display = listOf(
@@ -428,7 +454,7 @@ class CredentialIssuerMetadataTest {
             ),
             cryptographicBindingMethodsSupported = setOf(CryptographicBindingMethod.Jwk),
             proofTypesSupported = mapOf(
-                ProofTypeId.JWT.value to ProofType(proofSigningAlgValuesSupported = setOf("ES256")),
+                ProofType.JWT.value to ProofTypeMetadata(proofSigningAlgValuesSupported = setOf("ES256")),
             ),
         )
         val configurationSdJwt = CredentialConfiguration(
@@ -474,5 +500,24 @@ class CredentialIssuerMetadataTest {
         assertEquals("https://issuer.example/authorize", asMetadata.authorizationEndpoint)
         assertEquals("https://issuer.example/token", asMetadata.tokenEndpoint)
         assertEquals("https://issuer.example/jwks", asMetadata.jwksUri)
+    }
+
+    private fun encryptionJwks() = buildJsonObject {
+        put(
+            "keys",
+            JsonArray(
+                listOf(
+                    buildJsonObject {
+                        put("kty", JsonPrimitive("EC"))
+                        put("kid", JsonPrimitive("ac"))
+                        put("use", JsonPrimitive("enc"))
+                        put("crv", JsonPrimitive("P-256"))
+                        put("alg", JsonPrimitive("ECDH-ES"))
+                        put("x", JsonPrimitive("YO4epjifD-KWeq1sL2tNmm36BhXnkJ0He-WqMYrp9Fk"))
+                        put("y", JsonPrimitive("Hekpm0zfK7C-YccH5iBjcIXgf6YdUvNUac_0At55Okk"))
+                    }
+                )
+            )
+        )
     }
 }

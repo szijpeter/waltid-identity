@@ -8,13 +8,23 @@ import id.walt.mdoc.objects.mso.MobileSecurityObject
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlin.time.Clock
 
 
 private const val policyId = "mso_mdoc/mso"
 
 @Serializable
 @SerialName(policyId)
-class MsoVerificationMdocVpPolicy : MdocVPPolicy() {
+class MsoVerificationMdocVpPolicy(
+    /**
+     * When true, enforce EAA-6.2.7.1-04/05 (ETSI TS 119 472-1 v1.2.1):
+     * validFrom and validUntil SHALL have seconds precision and SHALL NOT contain fractions of seconds.
+     * Defaults to false so existing test fixtures with sub-second precision still pass.
+     * Set to true in ETSI plugtest / strict-conformance contexts.
+     */
+    @SerialName("strict_etsi_precision")
+    val strictEtsiPrecision: Boolean = false
+) : MdocVPPolicy() {
 
     override val id = policyId
     override val description = "Verify MSO"
@@ -32,8 +42,11 @@ class MsoVerificationMdocVpPolicy : MdocVPPolicy() {
         val timestamps = mso.validityInfo
         addResult("signed", timestamps.signed.toString())
         addResult("valid_from", timestamps.validFrom.toString())
-        addResult("valid_from", timestamps.validUntil.toString())
-        timestamps.validate()
+        addResult("valid_until", timestamps.validUntil.toString())
+        mso.precheck()
+        timestamps.validate(verificationContext?.verificationTime ?: Clock.System.now())
+
+        if (strictEtsiPrecision) timestamps.requireEtsiPrecision()
 
         require(MdocCrypto.isSupportedDigest(mso.digestAlgorithm)) {
             "MSO digest algorithm is not supported: ${mso.digestAlgorithm}"

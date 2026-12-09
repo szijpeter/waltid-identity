@@ -7,19 +7,17 @@ import id.walt.crypto.keys.TseKeyMeta
 import id.walt.crypto.keys.jwk.JWKKey
 import id.walt.crypto.utils.Base64Utils.base64toBase64Url
 import id.walt.crypto.utils.Base64Utils.decodeFromBase64Url
+import id.walt.crypto.utils.Base64Utils.encodeToBase64
 import id.walt.crypto.utils.Base64Utils.encodeToBase64Url
 import id.walt.crypto.utils.JsonUtils.toJsonElement
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.client.*
-import io.ktor.client.call.*
 import io.ktor.client.plugins.*
 import io.ktor.client.plugins.contentnegotiation.*
-import io.ktor.client.plugins.logging.*
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
-import io.ktor.util.*
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
@@ -33,6 +31,7 @@ import kotlin.js.JsExport
 import kotlin.random.Random
 
 private val logger = KotlinLogging.logger { }
+private const val TSE_PROVIDER = "HashiCorp Vault Transit"
 
 @OptIn(ExperimentalJsExport::class)
 @JsExport
@@ -101,16 +100,7 @@ class TSEKey(
         val keyStr = keyData["1"]?.jsonObject?.get("public_key")?.jsonPrimitive?.content
             ?: throw KeyNotFoundException(id = id)
 
-        logger.debug { "Public key PEM-encoded string is: $keyStr" }
-
-        val base64PublicKey = keyStr.lineSequence()
-            .filterNot { it.startsWith("-----") }
-            .joinToString("")
-            .replace("\\s".toRegex(), "") // Remove all whitespace just in case
-
-        logger.debug { "Base64 public key is: $base64PublicKey" }
-
-        return Base64.decode(base64PublicKey)
+        return decodeVaultPublicKey(keyStr)
     }
 
     private suspend fun retrieveKeyType(): KeyType = tseKeyToKeyTypeMapping(
@@ -159,7 +149,7 @@ class TSEKey(
     @JsPromise
     @JsExport.Ignore
     override suspend fun signRaw(plaintext: ByteArray, customSignatureAlgorithm: String?): ByteArray {
-        val body = mapOf("input" to plaintext.encodeBase64())
+        val body = mapOf("input" to plaintext.encodeToBase64())
         val signatureBase64 = httpRequest(HttpMethod.Post, "sign/$id", body)
             .tseJsonDataBody().jsonObject["signature"]?.jsonPrimitive?.content?.removePrefix("vault:v1:")
             ?: throw MissingSignatureException(
@@ -198,7 +188,7 @@ class TSEKey(
         check(detachedPlaintext != null) { "An detached plaintext is needed." }
 
         val body = mapOf(
-            "input" to detachedPlaintext.encodeBase64(), "signature" to "vault:v1:${signed.encodeBase64()}"
+            "input" to detachedPlaintext.encodeToBase64(), "signature" to "vault:v1:${signed.encodeToBase64()}"
         )
         val valid = httpRequest(HttpMethod.Post, "verify/$id", body)
             .tseJsonDataBody().jsonObject["valid"]?.jsonPrimitive?.boolean
@@ -323,20 +313,50 @@ class TSEKey(
             else -> throw KeyTypeNotSupportedException(type)
         }
 
+        internal fun decodeVaultPublicKey(publicKey: String): ByteArray {
+            val base64PublicKey = publicKey.lineSequence()
+                .filterNot { it.trim().startsWith("-----") }
+                .joinToString("")
+                .replace("\\s".toRegex(), "")
+
+            return runCatching { Base64.decode(base64PublicKey) }.getOrElse {
+                ExternalKmsError.requestFailed(
+                    provider = TSE_PROVIDER,
+                    operation = "public key decoding",
+                    message = "Vault returned a public key that is neither PEM nor base64 encoded",
+                    cause = it,
+                )
+            }
+        }
+
         @JvmBlocking
         @JvmAsync
         @JsPromise
         @JsExport.Ignore
-        suspend fun HttpResponse.tseJsonDataBody(): JsonObject {
-            val baseMsg = { "TSE server (URL: ${this.request.url}) returned invalid response: " }
+        suspend fun HttpResponse.tseJsonDataBody(operation: String = "request"): JsonObject {
+            val bodyStr = bodyAsText()
 
-            if (!status.isSuccess()) throw RuntimeException(baseMsg.invoke() + "non-success status: $status")
+            if (!status.isSuccess()) ExternalKmsError.requestFailed(
+                provider = TSE_PROVIDER,
+                operation = operation,
+                message = "returned HTTP ${status.value} ${status.description}: ${bodyStr.ifBlank { "empty response" }}",
+            )
 
-            return runCatching { this.body<JsonObject>() }.getOrElse {
-                val bodyStr = this.bodyAsText()
-                throw IllegalArgumentException(baseMsg.invoke() + if (bodyStr == "") "empty response (instead of JSON data)" else "invalid response: $bodyStr")
-            }["data"]?.jsonObject
-                ?: throw IllegalArgumentException(baseMsg.invoke() + "no data in response: ${this.bodyAsText()}")
+            val json = runCatching { Json.parseToJsonElement(bodyStr).jsonObject }.getOrElse {
+                ExternalKmsError.requestFailed(
+                    provider = TSE_PROVIDER,
+                    operation = operation,
+                    message = if (bodyStr.isBlank()) "returned an empty response instead of JSON" else "returned invalid JSON: $bodyStr",
+                    cause = it,
+                )
+            }
+
+            return json["data"]?.jsonObject
+                ?: ExternalKmsError.requestFailed(
+                    provider = TSE_PROVIDER,
+                    operation = operation,
+                    message = "response did not contain a data object: $bodyStr",
+                )
         }
 
         @JvmBlocking
@@ -345,28 +365,32 @@ class TSEKey(
         @JsExport.Ignore
         override suspend fun generate(type: KeyType, metadata: TSEKeyMetadata): TSEKey {
 
-            logger.debug { "Generating TSE key ($type)" }
+            return runCatching {
+                logger.debug { "Generating TSE key ($type)" }
 
-            val keyData = http.post("${metadata.server}/keys/k${metadata.id ?: Random.nextInt()}") {
-                header("X-Vault-Token", metadata.auth.getCachedLogin(metadata.server))
-                metadata.namespace?.let { header("X-Vault-Namespace", metadata.namespace) }
-                setBody(mapOf("type" to keyTypeToTseKeyMapping(type)))
-            }.tseJsonDataBody()
+                val keyData = http.post("${metadata.server}/keys/k${metadata.id ?: Random.nextInt()}") {
+                    header("X-Vault-Token", metadata.auth.getCachedLogin(metadata.server))
+                    metadata.namespace?.let { header("X-Vault-Namespace", metadata.namespace) }
+                    setBody(mapOf("type" to keyTypeToTseKeyMapping(type)))
+                }.tseJsonDataBody("key generation")
 
-            val keyName = keyData["name"]?.jsonPrimitive?.content
-                ?: throw TSEError.MissingKeyNameException()
+                val keyName = keyData["name"]?.jsonPrimitive?.content
+                    ?: throw TSEError.MissingKeyNameException()
 
-            val publicKey = (keyData["keys"]
-                ?: throw TSEError.MissingKeyDataException()).jsonObject["1"]!!.jsonObject["public_key"]!!.jsonPrimitive.content.decodeBase64Bytes()
+                val publicKeyStr = keyData["keys"]?.jsonObject?.get("1")?.jsonObject?.get("public_key")?.jsonPrimitive?.content
+                    ?: throw TSEError.MissingKeyDataException()
 
-            return TSEKey(
-                server = metadata.server,
-                auth = metadata.auth,
-                namespace = metadata.namespace,
-                id = keyName,
-                _publicKey = publicKey,
-                _keyType = type
-            ).apply { init() }
+                TSEKey(
+                    server = metadata.server,
+                    auth = metadata.auth,
+                    namespace = metadata.namespace,
+                    id = keyName,
+                    _publicKey = decodeVaultPublicKey(publicKeyStr),
+                    _keyType = type
+                ).apply { init() }
+            }.getOrElse {
+                ExternalKmsError.generationFailed(TSE_PROVIDER, type.name, it)
+            }
         }
 
         private val http = HttpClient {
@@ -375,10 +399,6 @@ class TSEKey(
             }
             defaultRequest {
                 header(HttpHeaders.ContentType, ContentType.Application.Json)
-            }
-            install(Logging) {
-                logger = Logger.DEFAULT
-                level = LogLevel.ALL
             }
         }
     }

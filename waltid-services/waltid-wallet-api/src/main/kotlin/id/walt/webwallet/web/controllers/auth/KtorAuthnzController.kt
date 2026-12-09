@@ -1,4 +1,3 @@
-@file:OptIn(ExperimentalUuidApi::class)
 
 package id.walt.webwallet.web.controllers.auth
 
@@ -6,8 +5,8 @@ import id.walt.commons.config.ConfigManager
 import id.walt.ktorauthnz.AuthContext
 import id.walt.ktorauthnz.KtorAuthnzManager
 import id.walt.ktorauthnz.accounts.identifiers.methods.Web3Identifier
-import id.walt.ktorauthnz.amendmends.AuthMethodFunctionAmendments
-import id.walt.ktorauthnz.amendmends.AuthMethodFunctionAmendments.Registration
+import id.walt.ktorauthnz.amendments.AuthMethodFunctionAmendments
+import id.walt.ktorauthnz.amendments.AuthMethodFunctionAmendments.Registration
 import id.walt.ktorauthnz.methods.AuthMethodManager
 import id.walt.ktorauthnz.methods.AuthenticationMethod
 import id.walt.ktorauthnz.methods.Web3
@@ -24,7 +23,6 @@ import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import kotlin.time.Clock
 import kotlin.time.toJavaInstant
-import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
 private val authConfig = ConfigManager.getConfig<KtorAuthnzConfig>()

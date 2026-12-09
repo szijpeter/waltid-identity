@@ -1,0 +1,43 @@
+api:
+  replicas: 1
+  type: ClusterIP
+  containerPort: 3000
+  image:
+    repository: waltid/issuer-api
+    tag: latest
+    imagePullPolicy: Always
+
+configMountPath: /waltid-issuer-api/config
+
+# Config files rendered into a ConfigMap and mounted at configMountPath.
+# Values support Helm templating (tpl), e.g. {{ .Values.ingress.host }}.
+# Kept empty by default so instances (which deep-merge maps) don't inherit
+# config files they shouldn't -- each instance declares its own set.
+# When empty, no ConfigMap or config volume is rendered.
+configFiles: {}
+
+# Plain container environment variables (name: value). Used by workloads that
+# configure via env vars instead of mounted config files (e.g. the portals).
+# Values support Helm templating (tpl), e.g. https://{{ .Values.ingress.host }}.
+env: {}
+
+# Names of pre-existing Kubernetes secrets whose keys are injected as env vars.
+# Mounted as optional, so a namespace without the secret still rolls out.
+envFromSecrets: []
+
+# Optional persistent data volume (used by wallet-api).
+persistence:
+  enabled: false
+  mountPath: /waltid-wallet-api/data/
+  accessMode: ReadWriteOnce
+  storageClass: gp3-retain
+  storageRequest: 1Gi
+
+ingress:
+  enabled: true
+  ingressClassName: traefik
+  host: issuer.portal.waltid.cloud
+  # Extra path -> sibling-release routes on this host, matched before the release's own '/'.
+  # Each entry: { path, pathType (default Prefix), service (sibling alias) | serviceName,
+  # portName (default http) }.
+  extraPaths: []

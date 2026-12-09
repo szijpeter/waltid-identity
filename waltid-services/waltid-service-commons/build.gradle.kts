@@ -1,27 +1,35 @@
 plugins {
     id("waltid.jvm.library")
     id("waltid.publish.maven")
-    id("com.github.gmazzo.buildconfig") version "5.4.0" // Add this line
+    alias(identityLibs.plugins.buildconfig)
 }
 
 group = "id.walt"
 
+kotlin {
+    compilerOptions {
+        allWarningsAsErrors.set(true)
+    }
+}
+
 
 dependencies {
     api(project(":waltid-libraries:waltid-library-commons"))
-    // OIDC
-    api(project(":waltid-libraries:protocols:waltid-openid4vc"))
+
+    api(project(":waltid-libraries:web:waltid-web-data-fetching"))
 
     api(project(":waltid-libraries:waltid-did"))
 
     // Ktor
     api(identityLibs.ktor.server.core)
+    api(identityLibs.ktor.server.cors)
     api(identityLibs.ktor.server.cio)
     api(identityLibs.ktor.server.status.pages)
     api(identityLibs.ktor.server.content.negotiation)
     api(identityLibs.ktor.serialization.kotlinx.json)
     implementation(identityLibs.ktor.server.auth)
-    implementation(identityLibs.ktor.client.okhttp)
+    implementation(identityLibs.ktor.client.java)
+    implementation(identityLibs.ktor.client.okhttp) // okhttp3 for fetchBinaryFile
 
     // Logging
     api(identityLibs.klogging) // JVM + ~JS
@@ -32,9 +40,9 @@ dependencies {
     api(identityLibs.clikt.core)
 
     // Config
-    api("com.sksamuel.hoplite:hoplite-core:2.9.0")
-    api("com.sksamuel.hoplite:hoplite-hocon:2.9.0")
-    api("com.sksamuel.hoplite:hoplite-hikaricp:2.9.0")
+    api(identityLibs.hoplite.core)
+    api(identityLibs.hoplite.hocon)
+    api(identityLibs.hoplite.hikaricp)
 
     // Kotlinx.serialization
     api(identityLibs.kotlinx.serialization.json)
@@ -43,18 +51,26 @@ dependencies {
     api(identityLibs.sksamuel.cohort)
 
     // OpenAPI
-    api("io.github.smiley4:ktor-openapi:5.6.0")
-    implementation("io.github.smiley4:ktor-swagger-ui:5.6.0")
-    implementation("io.github.smiley4:ktor-redoc:5.6.0")
-
-    implementation("io.github.smiley4:schema-kenerator-core:2.6.0")
-    implementation("io.github.smiley4:schema-kenerator-swagger:2.6.0")
-    implementation("io.github.smiley4:schema-kenerator-serialization:2.6.0")
-    implementation("io.github.smiley4:schema-kenerator-reflection:2.6.0")
+    api(platform(identityLibs.jackson.bom.tools))
+    api(identityLibs.smiley4.service.openapi)
+    implementation(identityLibs.smiley4.service.swagger.ui)
+    implementation(identityLibs.swagger.ui)
+    implementation(identityLibs.smiley4.service.redoc)
+    implementation(libs.bundles.smiley4.schema.kenerator)
+    constraints {
+        api(identityLibs.guava) {
+            because("Swagger Parser's transitive Guava dependency is affected by GHSA-xxph-c9ww-hj94")
+        }
+    }
 
     // Persistence
-    api("io.github.reactivecircus.cache4k:cache4k:0.14.0")
-    api("redis.clients:jedis:5.2.0")
+    api(identityLibs.cache4k)
+    api(identityLibs.jedis)
+    constraints {
+        api(identityLibs.json.java) {
+            because("Jedis's transitive JSON-java dependency is affected by CVE-2026-59171")
+        }
+    }
 
     // Testing
     testImplementation(identityLibs.bundles.waltid.ktortesting)

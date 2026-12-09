@@ -19,10 +19,13 @@ fun getDockerCredentials(rootDir: File): Pair<String, String> {
     )
 }
 
-// 2. Configure Ktor Docker extension
+// Match the service Dockerfiles and omit the affected Pebble helper (GO-2026-6859).
+val runtimeBaseImage = "amazoncorretto:25-al2023"
+
 ktor {
     docker {
-        jreVersion.set(JavaVersion.VERSION_21)
+        jreVersion.set(JavaVersion.VERSION_25)
+        customBaseImage.set(runtimeBaseImage)
 
         localImageName.set(project.name.replaceFirst("waltid-", "waltid/")) // waltid-verifier-api2 -> waltid/verifier-api2
         imageTag.set("${project.version}")
@@ -46,6 +49,7 @@ configure<JibExtension> {
         workingDirectory = "/${project.name}"
     }
     from {
+        image = runtimeBaseImage
         platforms {
             platform {
                 architecture = "amd64"
@@ -65,11 +69,26 @@ configure<JibExtension> {
             password = pass
         }
     }
+    // Bake the service's config/ directory into the image so the defaults always match the implementation.
+    if (file("config").isDirectory) {
+        extraDirectories {
+            paths {
+                path {
+                    setFrom("config")
+                    into = "/${project.name}/config"
+                }
+            }
+        }
+    }
 }
 
 // Required for hoplite to run correctly with buildFatJar task
 tasks.withType<ShadowJar> {
+    // Let the service and Kotlin metadata transformers see every matching entry;
+    // exclude duplicate paths that have no transformer.
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
     mergeServiceFiles()
-
-    duplicatesStrategy = DuplicatesStrategy.INCLUDE
+    filesMatching(listOf("META-INF/services/**", "META-INF/*.kotlin_module")) {
+        duplicatesStrategy = DuplicatesStrategy.INCLUDE
+    }
 }

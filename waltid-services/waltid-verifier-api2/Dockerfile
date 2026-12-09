@@ -26,7 +26,7 @@ WORKDIR /home/gradle/src/waltid-services/waltid-verifier-api2
 RUN gradle buildFatJar --no-daemon
 
 # Stage 3: Create the Runtime Image
-FROM amazoncorretto:22 AS runtime
+FROM amazoncorretto:25-al2023 AS runtime
 WORKDIR /waltid-verifier-api2
 
 # Create an unprivileged user and group
@@ -38,5 +38,5 @@ RUN yum install -y shadow-utils \
 COPY --chown=app:app --from=build /home/gradle/src/waltid-services/waltid-verifier-api2/build/libs/*.jar /waltid-verifier-api2/verifier-api2.jar
 
 USER app
-EXPOSE 7003
+EXPOSE 7004
 ENTRYPOINT ["java","-jar","/waltid-verifier-api2/verifier-api2.jar"]

@@ -388,15 +388,16 @@ object VerifierApiExamples {
         """
             {
                 "request_credentials": [ { "format": "mso_mdoc", "doc_type": "org.iso.18013.5.1.mDL" } ],
-                "trusted_root_cas":[ ${Json.encodeToJsonElement("-----BEGIN CERTIFICATE-----\nMIIBZTCCAQugAwIBAgII2x50/ui7K2wwCgYIKoZIzj0EAwIwFzEVMBMGA1UEAwwMTURPQyBST09UIENBMCAXDTI1MDUxNDE0MDI1M1oYDzIwNzUwNTAyMTQwMjUzWjAXMRUwEwYDVQQDDAxNRE9DIFJPT1QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARY/Swb4KSMi1n0p8zewsX6ssZvwdgJ+eWwgf81YmOJeRPHnuvIMth9NTpBdi6RUodKrowR5u9A+pMlPVuVn/F4oz8wPTAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUxaGwGuK+ZbdzYNqADTyJ/gqLRwkwCgYIKoZIzj0EAwIDSAAwRQIhAOEYhbDYF/1kgDgy4anwZfoULmwt4vt08U6EU2AjXI09AiACCM7m3FnO7bc+xYQRT+WBkZXe/Om4bVmlIK+av+SkCA==\n-----END CERTIFICATE-----\n")} ],
+                "trusted_root_cas":[ ${Json.encodeToJsonElement("-----BEGIN CERTIFICATE-----\nMIIB3jCCAYSgAwIBAgIULu5VAXkCuF+V/BRXZhLfwUSsiqwwCgYIKoZIzj0EAwIwJDEVMBMGA1UEAwwMV2FsdCBJRCBSb290MQswCQYDVQQGEwJBVDAeFw0yNjA4MTAxMjUyNDdaFw00NjA4MDUxMjUyNDdaMCQxFTATBgNVBAMMDFdhbHQgSUQgUm9vdDELMAkGA1UEBhMCQVQwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQbREg0GIX6hBQPd3kMad6BC5d6cjb0kNowagy+KgpEE3nd3hRrNqRLa6e7wGewS3G61LaSpGFgE9iT1ECuJTeBo4GTMIGQMBIGA1UdEwEB/wQIMAYBAf8CAQAwDgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBS5uwPge8/AkJhc5xPe+k1acwcF2jAqBgNVHRIEIzAhgQ5vZmZpY2VAd2FsdC5pZIYPaHR0cHM6Ly93YWx0LmlkMB8GA1UdIwQYMBaAFLm7A+B7z8CQmFznE976TVpzBwXaMAoGCCqGSM49BAMCA0gAMEUCIEpLzmKtA1bv/80hXVEJ3eIiS14KNHCfiXkUQxMKjNnuAiEA7JTFpHHYXi2zPTNovOXNP7mov8llZkgbKZwbkEn4fkc=\n-----END CERTIFICATE-----\n")} ],
                 "openid_profile": "ISO_18013_7_MDOC"
             }
 
         """.trimIndent()
     )
 
-    val iacaRootCertificate =
-        "-----BEGIN CERTIFICATE-----\nMIIBtDCCAVmgAwIBAgIUAOXLkeu9penFRno6oDcOBgT1odYwCgYIKoZIzj0EAwIwKDELMAkGA1UEBhMCQVQxGTAXBgNVBAMMEFdhbHRpZCBUZXN0IElBQ0EwHhcNMjUwNjAyMDYzOTQ0WhcNNDAwNTI5MDYzOTQ0WjAoMQswCQYDVQQGEwJBVDEZMBcGA1UEAwwQV2FsdGlkIFRlc3QgSUFDQTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABAZGrRN7Oeanhn7MOaGU6HhaCt8ZMySk/nRHefLbRq8lChr+PS6JqpCJ503sEvByXzPDgPsp0urKg/y0E+F7q9+jYTBfMB0GA1UdDgQWBBTxCn2nWMrE70qXb614U14BweY2azASBgNVHRMBAf8ECDAGAQH/AgEAMBoGA1UdEgQTMBGGD2h0dHBzOi8vd2FsdC5pZDAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwIDSQAwRgIhAOM37BjC48KhsSlU6mdJwlTLrad9VzlXVKc1GmjoCNm1AiEAkFRJalpz62QCOby9l7Vkq0LAdWVKiFMd0DmSxjsdT2U=\n-----END CERTIFICATE-----\n"
+    val iacaRootCertificate = requireNotNull(
+        VerifierApiExamples::class.java.getResource("/verifier-examples/certificate.pem")
+    ).readText()
 
     val mDLRequiredFieldsExample = buildJsonObject {
         put("request_credentials", buildJsonArray {

@@ -161,7 +161,7 @@ When working with DCQL presentations, you can re-check that revealed claims sati
 ## Available policies
 
 ### `signature`
-Verifies the cryptographic signature of a credential.
+Verifies the cryptographic signature of a credential. For DID issuers, JWT and SD-JWT credential signing keys must be authorized by `assertionMethod`, either by reference or as embedded verification methods. Authentication-only keys and DID documents without assertion methods are rejected.
 
 **Use case:** Ensure credential authenticity and integrity.
 
@@ -203,7 +203,7 @@ Validates that a credential is not being used before its `notBefore` or `issuedA
 ---
 
 ### `allowed-issuer`
-Validates that the credential issuer is in an allowed list.
+Validates that the parsed credential issuer is in an allowed list, including an issuer present only in the outer JWT `iss`. A missing issuer fails the policy.
 
 **Use case:** Restrict credentials to trusted issuers only.
 
@@ -298,6 +298,13 @@ Checks credential status using W3C or IETF status list formats.
 }
 ```
 
+The policy rejects a status list unless its signature verifies and its signer is authorized for the
+referenced credential. Without a custom status-list signer authorizer, the signer must use the same
+DID or `https` issuer, the same embedded certificate key, or a certificate issued by the credential's
+CA with `id-kp-oauthStatusSigning`. An IETF Status List Token must also carry the `statuslist+jwt` type, or for a CWT the
+`application/statuslist+cwt` type or CoAP content-format 279. It needs a numeric `iat` and a `sub`
+equal to the referenced URI, and must not be expired.
+
 **Example (Multiple BitstringStatusList entries):**
 ```json
 {
@@ -385,7 +392,7 @@ Validates credential issuer certificates against an ETSI Trust List (TSL/LoTE).
 {
   "policy": "etsi-trust-list",
   "trustLists": [
-    "https://www.signatur.rtr.at/currenttl.xml",
+    "https://www.signatur.rtr.at/vertrauensliste.xml",
     "https://ewc-consortium.github.io/ewc-trust-list/EWC-TL"
   ],
   "expectedEntityType": "WALLET_PROVIDER",
@@ -409,8 +416,9 @@ Validates credential issuer certificates against an ETSI Trust List (TSL/LoTE).
 | `expectedEntityType` | string | null | Filter: require specific entity type (`PID_PROVIDER`, `WALLET_PROVIDER`, `ATTESTATION_PROVIDER`, etc.) |
 | `expectedServiceType` | string | null | Filter: require specific service type |
 | `allowStaleSource` | boolean | false | If true, accept credentials from stale (but not expired) trust sources |
-| `requireAuthenticated` | boolean | false | If true, require trust source signature to be `VALIDATED` (XMLDSig verified) |
+| `requireAuthenticated` | boolean | false | Require a valid signature from an independently trusted signer |
 | `validateSignatures` | boolean | true | Validate XMLDSig signatures when loading inline trust lists |
+| `trustedSourceSignerCertificates` | string[] | `[]` | PEM or Base64-DER certificates authorized to sign a source |
 
 **Supported credential types:**
 - mDoc credentials with COSE signatures and x5c chain
@@ -434,14 +442,15 @@ Validates credential issuer certificates against an ETSI Trust List (TSL/LoTE).
     "status": "GRANTED"
   },
   "sourceFreshness": "FRESH",
-  "authenticity": "VALIDATED"
+  "authenticity": "AUTHENTICATED"
 }
 ```
 
 **Authenticity values:**
-- `VALIDATED` — Trust list XMLDSig signature verified successfully
+- `AUTHENTICATED` — Signature valid and signer independently trusted
+- `INTEGRITY_VERIFIED` — Signature valid; signer authorization not established
+- `UNVERIFIED` — Unsigned source or verification explicitly disabled
 - `FAILED` — Signature validation failed
-- `SKIPPED_DEMO` — Signature validation was disabled (testing/demo mode)
 
 ---
 

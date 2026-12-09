@@ -2,6 +2,7 @@ package id.walt.verifier2.sdjwt
 
 import id.walt.commons.config.ConfigManager
 import id.walt.commons.testing.E2ETest
+import id.walt.verifier2.useBoundVerifierAddress
 import id.walt.credentials.formats.DigitalCredential
 import id.walt.credentials.formats.MdocsCredential
 import id.walt.credentials.representations.X5CCertificateString
@@ -23,12 +24,16 @@ import id.walt.did.dids.resolver.LocalResolver
 import id.walt.policies2.vc.VCPolicyList
 import id.walt.policies2.vc.policies.CredentialSignaturePolicy
 import id.walt.verifier.openid.models.authorization.ClientMetadata
+import id.walt.verifier.openid.transactiondata.TransactionDataTypeRegistry
 import id.walt.verifier2.OSSVerifier2FeatureCatalog
 import id.walt.verifier2.OSSVerifier2ServiceConfig
+import id.walt.ktornotifications.core.KtorSessionNotifications
 import id.walt.verifier2.data.CrossDeviceFlowSetup
 import id.walt.verifier2.data.GeneralFlowConfig
+import id.walt.verifier2.data.SessionEvent
 import id.walt.verifier2.data.Verification2Session
 import id.walt.verifier2.data.VerificationSessionSetup
+import id.walt.verifier2.events.Verifier2WebhookRecorder
 import id.walt.verifier2.handlers.sessioncreation.VerificationSessionCreationResponse
 import id.walt.verifier2.verifierModule
 import id.waltid.openid4vp.wallet.WalletPresentFunctionality2
@@ -41,12 +46,15 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
-import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.Instant
 
+/**
+ * A presentation without disclosures passes VP checks but fails issuer signature verification.
+ * The credential policy and callback results must retain that failure.
+ */
 class IETFSdJwtVcNoDisclosuresVerifier2IntegrationTest {
 
     private val sdJwtVcDcqlQuery = DcqlQuery(
@@ -55,7 +63,7 @@ class IETFSdJwtVcNoDisclosuresVerifier2IntegrationTest {
                 id = "my_pid",
                 format = CredentialFormat.DC_SD_JWT,
                 meta = SdJwtVcMeta(
-                    vctValues = listOf("https://issuer.demo.walt.id/draft13/identity_credential")
+                    vctValues = listOf(SD_JWT_VC_TEST_VCT)
                 ),
                 claims = listOf(
                     ClaimsQuery(pathStrings = listOf("given_name")),
@@ -74,115 +82,17 @@ class IETFSdJwtVcNoDisclosuresVerifier2IntegrationTest {
         )
     )
 
-    private val verificationSessionSetup: VerificationSessionSetup = CrossDeviceFlowSetup(
-        core = GeneralFlowConfig(
-            dcqlQuery = sdJwtVcDcqlQuery,
-            policies = sdjwtvcPolicies
+    private fun verificationSessionSetup(notifications: KtorSessionNotifications): VerificationSessionSetup =
+        CrossDeviceFlowSetup(
+            core = GeneralFlowConfig(
+                dcqlQuery = sdJwtVcDcqlQuery,
+                policies = sdjwtvcPolicies,
+                notifications = notifications,
+            )
         )
-    )
 
-    private val walletCredentials = listOf(
-        Json.decodeFromString<DigitalCredential>(
-            """
-            {
-          "type": "vc-sd_jwt",
-          "dmtype": "sdjwtvcdm",
-          "disclosables": {
-            "$._sd": [
-              "lyZeYWrDdlJ9qTf4P0iPJQHYPRhq_MV4f_YrLuA2PF8"
-            ]
-          },
-          "disclosures": [
-            {
-              "salt": "ugiBtMSFQWdMe6jptE43pA",
-              "name": "birthdate",
-              "value": "1940-01-01",
-              "location": "$.birthdate",
-              "encoded": "WyJ1Z2lCdE1TRlFXZE1lNmpwdEU0M3BBIiwiYmlydGhkYXRlIiwiMTk0MC0wMS0wMSJd"
-            }
-          ],
-          "signedWithDisclosures": "eyJ4NWMiOlsiLS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tXG5NSUlCZVRDQ0FSOENGSHJXZ3JHbDVLZGVmU3ZSUWhSK2FvcWRmNDgrTUFvR0NDcUdTTTQ5QkFNQ01CY3hGVEFUQmdOVkJBTU1ERTFFVDBNZ1VrOVBWQ0JEUVRBZ0Z3MHlOVEExTVRReE5EQTRNRGxhR0E4eU1EYzFNRFV3TWpFME1EZ3dPVm93WlRFTE1Ba0dBMVVFQmhNQ1FWUXhEekFOQmdOVkJBZ01CbFpwWlc1dVlURVBNQTBHQTFVRUJ3d0dWbWxsYm01aE1SQXdEZ1lEVlFRS0RBZDNZV3gwTG1sa01SQXdEZ1lEVlFRTERBZDNZV3gwTG1sa01SQXdEZ1lEVlFRRERBZDNZV3gwTG1sek1Ga3dFd1lIS29aSXpqMENBUVlJS29aSXpqMERBUWNEUWdBRUcwUklOQmlGK29RVUQzZDVER25lZ1F1WGVuSTI5SkRhTUdvTXZpb0tSQk41M2Q0VWF6YWtTMnVudThCbnNFdHh1dFMya3FSaFlCUFlrOVJBcmlVM2dUQUtCZ2dxaGtqT1BRUURBZ05JQURCRkFpQU9Nd003aEg3cTlEaSttVDZxQ2k0THZCK2tIOE94TWhlSXJaMmVSUHh0RFFJaEFMSHpUeHd2TjhVZHQwWjJDcG84SkJpaHFhY2ZlWGtJeFZBTzhYa3htWGhCXG4tLS0tLUVORCBDRVJUSUZJQ0FURS0tLS0tIl0sImtpZCI6Ijl2dWFKeVV4Ung0S21IeW9aOWtqSnhNc19tanBubmYtbVBNOW5QTUc1MUEiLCJ0eXAiOiJ2YytzZC1qd3QiLCJhbGciOiJFUzI1NiJ9.eyJnaXZlbl9uYW1lIjoiSm9obiIsImZhbWlseV9uYW1lIjoiRG9lIiwiZW1haWwiOiJqb2huZG9lQGV4YW1wbGUuY29tIiwicGhvbmVfbnVtYmVyIjoiKzEtMjAyLTU1NS0wMTAxIiwiYWRkcmVzcyI6eyJzdHJlZXRfYWRkcmVzcyI6IjEyMyBNYWluIFN0IiwibG9jYWxpdHkiOiJBbnl0b3duIiwicmVnaW9uIjoiQW55c3RhdGUiLCJjb3VudHJ5IjoiVVMifSwiaXNfb3Zlcl8xOCI6dHJ1ZSwiaXNfb3Zlcl8yMSI6dHJ1ZSwiaXNfb3Zlcl82NSI6dHJ1ZSwiaWQiOiJ1cm46dXVpZDoxNTAzMDk4OS1lMzlmLTQ4MzEtODhlZS1iZjUzZGJlMjlmNjgiLCJpYXQiOjE3NTk5Nzg4NzAsIm5iZiI6MTc1OTk3ODg3MCwiZXhwIjoxNzkxNTE0ODcwLCJpc3MiOiJodHRwczovL2lzc3Vlci5kZW1vLndhbHQuaWQvZHJhZnQxMyIsImNuZiI6eyJraWQiOiJkaWQ6a2V5OnpEbmFlWWI3RGFrUVdtWWtyTGttc1ZFUkFhekY1WWExRzVueGJTblFjTEpaOENyMTcifSwidmN0IjoiaHR0cHM6Ly9pc3N1ZXIuZGVtby53YWx0LmlkL2RyYWZ0MTMvaWRlbnRpdHlfY3JlZGVudGlhbCIsImRpc3BsYXkiOltdLCJfc2QiOlsibHlaZVlXckRkbEo5cVRmNFAwaVBKUUhZUFJocV9NVjRmX1lyTHVBMlBGOCJdfQ.FRi4y983m4c9u9VrmJDa7KY6o--7HPpHZW3nLGmv_yT5OTLszFn-nTlON9BeN3CzqDDvwDI9X41vm8h3m1fPSg~WyJ1Z2lCdE1TRlFXZE1lNmpwdEU0M3BBIiwiYmlydGhkYXRlIiwiMTk0MC0wMS0wMSJd",
-          "credentialData": {
-            "given_name": "John",
-            "family_name": "Doe",
-            "email": "johndoe@example.com",
-            "phone_number": "+1-202-555-0101",
-            "address": {
-              "street_address": "123 Main St",
-              "locality": "Anytown",
-              "region": "Anystate",
-              "country": "US"
-            },
-            "is_over_18": true,
-            "is_over_21": true,
-            "is_over_65": true,
-            "id": "urn:uuid:15030989-e39f-4831-88ee-bf53dbe29f68",
-            "iat": 1759978870,
-            "nbf": 1759978870,
-            "exp": 1791514870,
-            "iss": "https://issuer.demo.walt.id/draft13",
-            "cnf": {
-              "kid": "did:key:zDnaeYb7DakQWmYkrLkmsVERAazF5Ya1G5nxbSnQcLJZ8Cr17"
-            },
-            "vct": "https://issuer.demo.walt.id/draft13/identity_credential",
-            "display": [],
-            "birthdate": "1940-01-01"
-          },
-          "originalCredentialData": {
-            "given_name": "John",
-            "family_name": "Doe",
-            "email": "johndoe@example.com",
-            "phone_number": "+1-202-555-0101",
-            "address": {
-              "street_address": "123 Main St",
-              "locality": "Anytown",
-              "region": "Anystate",
-              "country": "US"
-            },
-            "is_over_18": true,
-            "is_over_21": true,
-            "is_over_65": true,
-            "id": "urn:uuid:15030989-e39f-4831-88ee-bf53dbe29f68",
-            "iat": 1759978870,
-            "nbf": 1759978870,
-            "exp": 1791514870,
-            "iss": "https://issuer.demo.walt.id/draft13",
-            "cnf": {
-              "kid": "did:key:zDnaeYb7DakQWmYkrLkmsVERAazF5Ya1G5nxbSnQcLJZ8Cr17"
-            },
-            "vct": "https://issuer.demo.walt.id/draft13/identity_credential",
-            "display": [],
-            "_sd": [
-              "lyZeYWrDdlJ9qTf4P0iPJQHYPRhq_MV4f_YrLuA2PF8"
-            ]
-          },
-          "issuer": "https://issuer.demo.walt.id/draft13",
-          "signature": {
-            "type": "signature-sd_jwt",
-            "signature": "FRi4y983m4c9u9VrmJDa7KY6o--7HPpHZW3nLGmv_yT5OTLszFn-nTlON9BeN3CzqDDvwDI9X41vm8h3m1fPSg",
-            "jwtHeader": {
-              "x5c": [
-                "-----BEGIN CERTIFICATE-----\nMIIBeTCCAR8CFHrWgrGl5KdefSvRQhR+aoqdf48+MAoGCCqGSM49BAMCMBcxFTATBgNVBAMMDE1ET0MgUk9PVCBDQTAgFw0yNTA1MTQxNDA4MDlaGA8yMDc1MDUwMjE0MDgwOVowZTELMAkGA1UEBhMCQVQxDzANBgNVBAgMBlZpZW5uYTEPMA0GA1UEBwwGVmllbm5hMRAwDgYDVQQKDAd3YWx0LmlkMRAwDgYDVQQLDAd3YWx0LmlkMRAwDgYDVQQDDAd3YWx0LmlzMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEG0RINBiF+oQUD3d5DGnegQuXenI29JDaMGoMvioKRBN53d4UazakS2unu8BnsEtxutS2kqRhYBPYk9RAriU3gTAKBggqhkjOPQQDAgNIADBFAiAOMwM7hH7q9Di+mT6qCi4LvB+kH8OxMheIrZ2eRPxtDQIhALHzTxwvN8Udt0Z2Cpo8JBihqacfeXkIxVAO8XkxmXhB\n-----END CERTIFICATE-----"
-              ],
-              "kid": "9vuaJyUxRx4KmHyoZ9kjJxMs_mjpnnf-mPM9nPMG51A",
-              "typ": "vc+sd-jwt",
-              "alg": "ES256"
-            },
-            "providedDisclosures": [
-              {
-                "salt": "ugiBtMSFQWdMe6jptE43pA",
-                "name": "birthdate",
-                "value": "1940-01-01",
-                "location": "$.birthdate",
-                "encoded": "WyJ1Z2lCdE1TRlFXZE1lNmpwdEU0M3BBIiwiYmlydGhkYXRlIiwiMTk0MC0wMS0wMSJd"
-              }
-            ]
-          },
-          "signed": "eyJ4NWMiOlsiLS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tXG5NSUlCZVRDQ0FSOENGSHJXZ3JHbDVLZGVmU3ZSUWhSK2FvcWRmNDgrTUFvR0NDcUdTTTQ5QkFNQ01CY3hGVEFUQmdOVkJBTU1ERTFFVDBNZ1VrOVBWQ0JEUVRBZ0Z3MHlOVEExTVRReE5EQTRNRGxhR0E4eU1EYzFNRFV3TWpFME1EZ3dPVm93WlRFTE1Ba0dBMVVFQmhNQ1FWUXhEekFOQmdOVkJBZ01CbFpwWlc1dVlURVBNQTBHQTFVRUJ3d0dWbWxsYm01aE1SQXdEZ1lEVlFRS0RBZDNZV3gwTG1sa01SQXdEZ1lEVlFRTERBZDNZV3gwTG1sa01SQXdEZ1lEVlFRRERBZDNZV3gwTG1sek1Ga3dFd1lIS29aSXpqMENBUVlJS29aSXpqMERBUWNEUWdBRUcwUklOQmlGK29RVUQzZDVER25lZ1F1WGVuSTI5SkRhTUdvTXZpb0tSQk41M2Q0VWF6YWtTMnVudThCbnNFdHh1dFMya3FSaFlCUFlrOVJBcmlVM2dUQUtCZ2dxaGtqT1BRUURBZ05JQURCRkFpQU9Nd003aEg3cTlEaSttVDZxQ2k0THZCK2tIOE94TWhlSXJaMmVSUHh0RFFJaEFMSHpUeHd2TjhVZHQwWjJDcG84SkJpaHFhY2ZlWGtJeFZBTzhYa3htWGhCXG4tLS0tLUVORCBDRVJUSUZJQ0FURS0tLS0tIl0sImtpZCI6Ijl2dWFKeVV4Ung0S21IeW9aOWtqSnhNc19tanBubmYtbVBNOW5QTUc1MUEiLCJ0eXAiOiJ2YytzZC1qd3QiLCJhbGciOiJFUzI1NiJ9.eyJnaXZlbl9uYW1lIjoiSm9obiIsImZhbWlseV9uYW1lIjoiRG9lIiwiZW1haWwiOiJqb2huZG9lQGV4YW1wbGUuY29tIiwicGhvbmVfbnVtYmVyIjoiKzEtMjAyLTU1NS0wMTAxIiwiYWRkcmVzcyI6eyJzdHJlZXRfYWRkcmVzcyI6IjEyMyBNYWluIFN0IiwibG9jYWxpdHkiOiJBbnl0b3duIiwicmVnaW9uIjoiQW55c3RhdGUiLCJjb3VudHJ5IjoiVVMifSwiaXNfb3Zlcl8xOCI6dHJ1ZSwiaXNfb3Zlcl8yMSI6dHJ1ZSwiaXNfb3Zlcl82NSI6dHJ1ZSwiaWQiOiJ1cm46dXVpZDoxNTAzMDk4OS1lMzlmLTQ4MzEtODhlZS1iZjUzZGJlMjlmNjgiLCJpYXQiOjE3NTk5Nzg4NzAsIm5iZiI6MTc1OTk3ODg3MCwiZXhwIjoxNzkxNTE0ODcwLCJpc3MiOiJodHRwczovL2lzc3Vlci5kZW1vLndhbHQuaWQvZHJhZnQxMyIsImNuZiI6eyJraWQiOiJkaWQ6a2V5OnpEbmFlWWI3RGFrUVdtWWtyTGttc1ZFUkFhekY1WWExRzVueGJTblFjTEpaOENyMTcifSwidmN0IjoiaHR0cHM6Ly9pc3N1ZXIuZGVtby53YWx0LmlkL2RyYWZ0MTMvaWRlbnRpdHlfY3JlZGVudGlhbCIsImRpc3BsYXkiOltdLCJfc2QiOlsibHlaZVlXckRkbEo5cVRmNFAwaVBKUUhZUFJocV9NVjRmX1lyTHVBMlBGOCJdfQ.FRi4y983m4c9u9VrmJDa7KY6o--7HPpHZW3nLGmv_yT5OTLszFn-nTlON9BeN3CzqDDvwDI9X41vm8h3m1fPSg",
-          "format": "dc+sd-jwt"
-        }
-        """.trimIndent()
-        ),
+    private suspend fun walletCredentials() = listOf(
+        issueSdJwtVcForHolder(holderDid).withInvalidIssuerSignature(),
         MdocsCredential(
             credentialData = Json.decodeFromString(
                 """
@@ -286,8 +196,8 @@ class IETFSdJwtVcNoDisclosuresVerifier2IntegrationTest {
 
     private suspend fun selectCredentialsForQuery(
         query: DcqlQuery,
+        storedCredentials: List<DigitalCredential>,
     ): Map<String, List<DcqlMatcher.DcqlMatchResult>> {
-        val storedCredentials = walletCredentials
 
         val dcqlCredentials = storedCredentials.mapIndexed { idx, credential ->
             RawDcqlCredential(
@@ -312,19 +222,19 @@ class IETFSdJwtVcNoDisclosuresVerifier2IntegrationTest {
     @Test
     fun test() {
         val host = "127.0.0.1"
-        val port = 17021
 
-        E2ETest(host, port, true).testBlock(
+        Verifier2WebhookRecorder().start().use { webhook ->
+        E2ETest(host, 0, true).testBlock(
             features = listOf(OSSVerifier2FeatureCatalog),
             preload = {
                 ConfigManager.preloadConfig(
                     "verifier-service", OSSVerifier2ServiceConfig(
-                        clientId = "verifier2",
+                        clientId = null,
                         clientMetadata = ClientMetadata(
                             clientName = "Verifier2",
                             logoUri = "https://images.squarespace-cdn.com/content/v1/609c0ddf94bcc0278a7cbdb4/4d493ccf-c893-4882-925f-fda3256c38f4/Walt.id_Logo_transparent.png"
                         ),
-                        urlPrefix = "http://$host:$port/verification-session",
+                        urlPrefix = "http://$host/verification-session",
                         urlHost = "openid4vp://authorize"
                     )
                 )
@@ -337,14 +247,18 @@ class IETFSdJwtVcNoDisclosuresVerifier2IntegrationTest {
             },
             module = Application::verifierModule
         ) {
+            useBoundVerifierAddress()
             val http = testHttpClient()
+            val walletCredentials = walletCredentials()
 
             // Create the verification session
+            val creationStarted = Clock.System.now()
             val verificationSessionResponse = testAndReturn("Create verification session") {
                 http.post("/verification-session/create") {
-                    setBody(verificationSessionSetup)
+                    setBody(verificationSessionSetup(webhook.notifications()))
                 }.body<VerificationSessionCreationResponse>()
             }
+            val creationCompleted = Clock.System.now()
             println("Verification Session Response: $verificationSessionResponse")
 
             // Check verification session
@@ -365,7 +279,7 @@ class IETFSdJwtVcNoDisclosuresVerifier2IntegrationTest {
             // Check created session
             test("Check Verification Session") {
                 assertTrue {
-                    info1.creationDate.wasWithinLastSeconds()
+                    info1.creationDate in creationStarted..creationCompleted
                 }
             }
 
@@ -376,7 +290,8 @@ class IETFSdJwtVcNoDisclosuresVerifier2IntegrationTest {
 
             val selectCallback: suspend (DcqlQuery) -> Map<String, List<DcqlMatcher.DcqlMatchResult>> = { query ->
                 selectCredentialsForQuery(
-                    query = query
+                    query = query,
+                    storedCredentials = walletCredentials,
                 )
             }
 
@@ -387,7 +302,8 @@ class IETFSdJwtVcNoDisclosuresVerifier2IntegrationTest {
                     presentationRequestUrl = bootstrapUrl!!,
                     selectCredentialsForQuery = selectCallback,
                     holderPoliciesToRun = null,
-                    runPolicies = null
+                    runPolicies = null,
+                    transactionDataTypeRegistry = TransactionDataTypeRegistry(emptySet()),
                 )
             }
 
@@ -399,8 +315,11 @@ class IETFSdJwtVcNoDisclosuresVerifier2IntegrationTest {
 
                 val resp = presentationResult.getOrThrow()
                 println("Response: $resp")
-                assertTrue("Transmission success is false") { resp.transmissionSuccess == true }
-                assertTrue { resp.verifierResponse!!.jsonObject["status"]!!.jsonPrimitive.content == "received" }
+                assertTrue("Invalid issuer signature must be rejected") { resp.transmissionSuccess == false }
+                assertTrue {
+                    val description = resp.verifierResponse!!.jsonObject["error_description"]!!.jsonPrimitive.content
+                    description == "Invalid presentation response"
+                }
             }
 
 
@@ -413,23 +332,27 @@ class IETFSdJwtVcNoDisclosuresVerifier2IntegrationTest {
             // Check created session
             test("Check Verification Session after presentation") {
                 assertTrue { info2.attempted }
-                assertTrue { info2.status == Verification2Session.VerificationSessionStatus.SUCCESSFUL }
-
-                assertNotNull(info2.presentedCredentials)
-                assertEquals(info2.presentedCredentials!!.size, 1)
-                assertNotNull(info2.presentedCredentials!!["my_pid"])
-                assertTrue { info2.presentedCredentials!!["my_pid"]!!.size == 1 }
-
-                assertNotNull(info2.policyResults)
-                assertTrue { info2.policyResults!!.overallSuccess }
-                assertTrue { info2.policyResults!!.vcPolicies.size == 1 }
+                assertTrue { info2.status == Verification2Session.VerificationSessionStatus.FAILED }
+                val policyResults = assertNotNull(info2.policyResults)
+                assertTrue { policyResults.vpPolicies.getValue("my_pid").values.all { it.success } }
+                assertTrue { policyResults.vpPolicies.getValue("my_pid").getValue("dc+sd-jwt/exp-check").success }
+                assertEquals(listOf("signature"), policyResults.vcPolicies.filterNot { it.success }.map { it.policy.id })
+                val signatureResult = policyResults.vcPolicies.single { it.policy.id == "signature" }
+                assertEquals("Invalid JWS signature", signatureResult.error)
+                val presentedCredential = assertNotNull(info2.presentedCredentials).getValue("my_pid").single()
+                assertFalse(presentedCredential.credentialData.containsKey("birthdate"))
             }
+
+            test("Emit SD-JWT verification callback events through presentation validation") {
+                webhook.assertReceivedInOrder(
+                    sessionId,
+                    Verifier2WebhookRecorder.successfulPresentationEvents,
+                )
+                webhook.assertDoesNotContain(sessionId, SessionEvent.presentation_validation_failed)
+                webhook.assertDoesNotContain(sessionId, SessionEvent.wallet_error_response_received)
+            }
+        }
         }
     }
 
-    // Utils:
-    private fun Instant.wasWithinLastSeconds(): Boolean {
-        val now = Clock.System.now()
-        return this <= now && (now - this) <= 1500.milliseconds
-    }
 }

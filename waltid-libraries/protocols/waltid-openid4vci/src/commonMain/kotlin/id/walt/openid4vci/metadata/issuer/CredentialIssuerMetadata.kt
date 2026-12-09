@@ -1,5 +1,6 @@
 package id.walt.openid4vci.metadata.issuer
 
+import id.walt.openid4vci.requests.credential.encryption.CredentialEncryptionProfile
 import io.ktor.http.Url
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KeepGeneratedSerializer
@@ -125,6 +126,15 @@ data class CredentialIssuerMetadata(
             display: List<IssuerDisplay>? = null,
         ): CredentialIssuerMetadata {
             val normalized = baseUrl.trimEnd('/')
+            val resolvedCredentialResponseEncryption = credentialResponseEncryption
+                ?: credentialRequestEncryption?.let {
+                    CredentialResponseEncryption(
+                        algValuesSupported = CredentialEncryptionProfile.responseAlgValuesSupported,
+                        encValuesSupported = it.encValuesSupported,
+                        zipValuesSupported = it.zipValuesSupported,
+                        encryptionRequired = it.encryptionRequired,
+                    )
+                }
             return CredentialIssuerMetadata(
                 credentialIssuer = normalized,
                 credentialEndpoint = normalized + credentialEndpointPath,
@@ -134,7 +144,7 @@ data class CredentialIssuerMetadata(
                 notificationEndpoint = notificationEndpointPath?.let { normalized + it },
                 nonceEndpoint = nonceEndpointPath?.let { normalized + it },
                 credentialRequestEncryption = credentialRequestEncryption,
-                credentialResponseEncryption = credentialResponseEncryption,
+                credentialResponseEncryption = resolvedCredentialResponseEncryption,
                 batchCredentialIssuance = batchCredentialIssuance,
                 display = display,
             )
@@ -191,10 +201,16 @@ internal object CredentialIssuerMetadataSerializer : KSerializer<CredentialIssue
             value.deferredCredentialEndpoint?.let { put("deferred_credential_endpoint", JsonPrimitive(it)) }
             value.notificationEndpoint?.let { put("notification_endpoint", JsonPrimitive(it)) }
             value.credentialRequestEncryption?.let {
-                put("credential_request_encryption", Json.encodeToJsonElement(CredentialRequestEncryption.serializer(), it))
+                put(
+                    "credential_request_encryption",
+                    Json.encodeToJsonElement(CredentialRequestEncryption.serializer(), it)
+                )
             }
             value.credentialResponseEncryption?.let {
-                put("credential_response_encryption", Json.encodeToJsonElement(CredentialResponseEncryption.serializer(), it))
+                put(
+                    "credential_response_encryption",
+                    Json.encodeToJsonElement(CredentialResponseEncryption.serializer(), it)
+                )
             }
             value.batchCredentialIssuance?.let {
                 put("batch_credential_issuance", Json.encodeToJsonElement(BatchCredentialIssuance.serializer(), it))

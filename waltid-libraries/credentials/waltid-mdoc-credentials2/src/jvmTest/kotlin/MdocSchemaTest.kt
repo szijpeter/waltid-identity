@@ -1,13 +1,11 @@
 @file:OptIn(ExperimentalSerializationApi::class)
 
-import MdocIssuanceTest.Companion.holderKeyInit
-import MdocIssuanceTest.Companion.issuerCertCose
-import MdocIssuanceTest.Companion.issuerKeyInit
+import MdocIssuanceTest.Companion.createTestKeyMaterial
 import MdocIssuanceTest.Companion.makeDocument
 import MdocIssuanceTest.Companion.verifyIssued
-import id.walt.cose.JWKKeyCoseTransform.getCosePublicKey
 import id.walt.cose.coseCompliantCbor
 import id.walt.cose.toCoseVerifier
+import id.walt.mdoc.encoding.toMdocTDateString
 import id.walt.mdoc.issuance.MdocIssuer
 import id.walt.mdoc.objects.document.Document
 import id.walt.mdoc.schema.MdocsSchema
@@ -54,8 +52,7 @@ class MdocSchemaTest {
 
     @Test
     fun testIssuanceWithSchema() = runTest {
-        val issuerKey = issuerKeyInit()
-        val holderKey = holderKeyInit().getPublicKey().getCosePublicKey()
+        val (issuerKey, holderKey, issuerCertificateChain) = createTestKeyMaterial()
         val issuerPublicKey = issuerKey.getPublicKey()
         val issuerPublicCoseVerifier = issuerPublicKey.toCoseVerifier()
 
@@ -70,7 +67,7 @@ class MdocSchemaTest {
                     put("height", JsonPrimitive(80u)) // uint
                     put("flag", true) // bool
                     put("birth_date", LocalDate(2000, 12, 30).toString()) // full-date
-                    put("issue_date", Clock.System.now().toString()) // tdate
+                    put("issue_date", Clock.System.now().toMdocTDateString()) // tdate (second resolution)
                 },
                 "waltid.credential.nsspecial" to buildJsonObject {
                     putJsonArray("nationalities") {
@@ -94,7 +91,7 @@ class MdocSchemaTest {
 
         val issuerSigned = MdocIssuer.issueUniversal(
             issuerKey = issuerKey,
-            issuerCertificate = issuerCertCose,
+            issuerCertificate = issuerCertificateChain,
             holderKey = holderKey,
             docType = docType,
             data = credentialData,
@@ -122,8 +119,7 @@ class MdocSchemaTest {
 
     @Test
     fun testCustomIssuanceWithoutSchema() = runTest {
-        val issuerKey = issuerKeyInit()
-        val holderKey = holderKeyInit().getPublicKey().getCosePublicKey()
+        val (issuerKey, holderKey, issuerCertificateChain) = createTestKeyMaterial()
         val issuerPublicKey = issuerKey.getPublicKey()
         val issuerPublicCoseVerifier = issuerPublicKey.toCoseVerifier()
 
@@ -137,7 +133,7 @@ class MdocSchemaTest {
                     put("height", JsonPrimitive(80u)) // uint
                     put("flag", true) // bool
                     put("birth_date", LocalDate(2000, 12, 30).toString()) // full-date
-                    put("issue_date", Clock.System.now().toString()) // tdate
+                    put("issue_date", Clock.System.now().toMdocTDateString()) // tdate (second resolution)
                 },
                 "waltid.credential.nsspecial" to buildJsonObject {
                     putJsonArray("nationalities") {
@@ -161,7 +157,7 @@ class MdocSchemaTest {
 
         val issuerSigned = MdocIssuer.issueUniversal(
             issuerKey = issuerKey,
-            issuerCertificate = issuerCertCose,
+            issuerCertificate = issuerCertificateChain,
             holderKey = holderKey,
             docType = docType,
             data = credentialData

@@ -1,16 +1,33 @@
 package id.walt.openid4vci.handlers.granttypes.preauthorizedcode
 
-import id.walt.openid4vci.GrantType
+import id.walt.openid4vci.clientauth.attestation.withClientAuthentication
+import id.walt.openid4vci.clientauth.attestation.clientAuthenticationClaims
+import id.walt.openid4vci.DEFAULT_ACCESS_TOKEN_LIFETIME_SECONDS
+import id.walt.openid4vci.DEFAULT_REFRESH_TOKEN_LIFETIME_SECONDS
 import id.walt.openid4vci.DefaultClient
-import id.walt.openid4vci.handlers.endpoints.token.TokenEndpointHandler
+import id.walt.openid4vci.GrantType
+import id.walt.openid4vci.Session
+import id.walt.openid4vci.TokenType
 import id.walt.openid4vci.errors.OAuthError
-import id.walt.openid4vci.responses.token.AccessTokenResponseResult
-import id.walt.openid4vci.responses.token.AccessTokenResponse
+import id.walt.openid4vci.errors.OAuthErrorCodes
+import id.walt.openid4vci.handlers.endpoints.token.TokenEndpointHandler
 import id.walt.openid4vci.preauthorized.hashTxCode
 import id.walt.openid4vci.repository.preauthorized.PreAuthorizedCodeRepository
+import id.walt.openid4vci.repository.refresh.DefaultRefreshTokenRecord
+import id.walt.openid4vci.repository.refresh.RefreshTokenRepository
 import id.walt.openid4vci.requests.token.AccessTokenRequest
-import id.walt.openid4vci.tokens.AccessTokenService
+import id.walt.openid4vci.requests.token.sanitizeForStorage
+import id.walt.openid4vci.responses.token.AccessTokenResponse
+import id.walt.openid4vci.responses.token.TokenResponseOptions
+import id.walt.openid4vci.responses.token.TokenCredentialAuthorization
+import id.walt.openid4vci.responses.token.AccessTokenResponseResult
+import id.walt.openid4vci.tokens.access.AccessTokenIssuer
+import id.walt.openid4vci.tokens.access.accessTokenType
+import id.walt.openid4vci.tokens.access.refreshTokenDpopBinding
+import id.walt.openid4vci.tokens.access.dpopAccessTokenClaims
 import id.walt.openid4vci.tokens.jwt.defaultAccessTokenClaims
+import id.walt.openid4vci.tokens.refresh.RefreshTokenGenerationRequest
+import id.walt.openid4vci.tokens.refresh.RefreshTokenIssuer
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
@@ -22,39 +39,77 @@ import kotlin.time.Instant
  */
 class PreAuthorizedCodeTokenEndpoint(
     private val codeRepository: PreAuthorizedCodeRepository,
-    private val tokenService: AccessTokenService,
+    private val accessTokenIssuer: AccessTokenIssuer,
+    private val refreshTokenRepository: RefreshTokenRepository,
+    private val refreshTokenIssuer: RefreshTokenIssuer,
+    private val refreshTokenLifetimeSeconds: Long = DEFAULT_REFRESH_TOKEN_LIFETIME_SECONDS,
 ) : TokenEndpointHandler {
 
     override fun canHandleTokenEndpointRequest(request: AccessTokenRequest): Boolean =
         request.grantTypes.contains(GrantType.PreAuthorizedCode.value)
 
-    override suspend fun handleTokenEndpointRequest(request: AccessTokenRequest): AccessTokenResponseResult {
+    override suspend fun handleTokenEndpointRequest(request: AccessTokenRequest, options: TokenResponseOptions): AccessTokenResponseResult {
+        val unresolvedRequest = request.withSession(null)
+
         if (!canHandleTokenEndpointRequest(request)) {
             return AccessTokenResponseResult.Failure(
-                OAuthError(
-                    error = "unsupported_grant_type",
+                request = unresolvedRequest,
+                error = OAuthError(
+                    error = OAuthErrorCodes.UNSUPPORTED_GRANT_TYPE,
                     description = "${GrantType.PreAuthorizedCode.value} grant not requested",
                 ),
             )
         }
 
         val code = request.requestForm["pre-authorized_code"]?.firstOrNull()
-            ?: return AccessTokenResponseResult.Failure(OAuthError("invalid_request", "Missing pre-authorized_code"))
+            ?: return AccessTokenResponseResult.Failure(
+                unresolvedRequest,
+                OAuthError(OAuthErrorCodes.INVALID_REQUEST, "Missing pre-authorized_code"),
+            )
 
         val record = codeRepository.get(code)
             ?: return AccessTokenResponseResult.Failure(
-                OAuthError(
-                    error = "invalid_grant",
+                request = unresolvedRequest,
+                error = OAuthError(
+                    error = OAuthErrorCodes.INVALID_GRANT,
                     description = "Pre-authorized code is invalid or has already been used",
                 ),
-            )
+        )
+        val resolvedRequest = unresolvedRequest.withSession(record.session.copy())
 
-        val providedTxCode = request.requestForm["tx_code"]?.firstOrNull()
-        if (record.txCode != null && providedTxCode.isNullOrBlank()) {
+        record.clientId?.let { boundClientId ->
+            val authenticatedClient = request.authenticatedClient
+                ?: return AccessTokenResponseResult.Failure(
+                    resolvedRequest,
+                    OAuthError(OAuthErrorCodes.INVALID_CLIENT, "Client authentication is required for this pre-authorized code"),
+                )
+
+            if (authenticatedClient.id != boundClientId) {
+                return AccessTokenResponseResult.Failure(
+                    resolvedRequest,
+                    OAuthError(OAuthErrorCodes.INVALID_GRANT, "Client mismatch for pre-authorized code"),
+                )
+            }
+        }
+
+        // OpenID4VCI 1.0 section 6.3: missing or unexpected is invalid_request, wrong is invalid_grant.
+        val providedTxCode = request.requestForm["tx_code"]?.firstOrNull()?.takeIf { it.isNotBlank() }
+        if (record.txCode != null && providedTxCode == null) {
             return AccessTokenResponseResult.Failure(
+                resolvedRequest,
                 OAuthError(
-                    error = "invalid_grant",
+                    error = OAuthErrorCodes.INVALID_REQUEST,
                     description = "tx_code is required for this pre-authorized code",
+                ),
+            )
+        }
+
+        if (record.txCode == null && providedTxCode != null) {
+            return AccessTokenResponseResult.Failure(
+                resolvedRequest,
+                OAuthError(
+                    error = OAuthErrorCodes.INVALID_REQUEST,
+                    description = "tx_code was provided but is not expected for this pre-authorized code",
                 ),
             )
         }
@@ -64,8 +119,9 @@ class PreAuthorizedCodeTokenEndpoint(
             record.txCodeValue != hashTxCode(providedTxCode)
         ) {
             return AccessTokenResponseResult.Failure(
+                resolvedRequest,
                 OAuthError(
-                    error = "invalid_grant",
+                    error = OAuthErrorCodes.INVALID_GRANT,
                     description = "tx_code is invalid",
                 ),
             )
@@ -73,14 +129,15 @@ class PreAuthorizedCodeTokenEndpoint(
 
         val consumed = codeRepository.consume(code)
             ?: return AccessTokenResponseResult.Failure(
+                resolvedRequest,
                 OAuthError(
-                    error = "invalid_grant",
+                    error = OAuthErrorCodes.INVALID_GRANT,
                     description = "Pre-authorized code is invalid or has already been used",
                 ),
             )
 
         val session = consumed.session.copy()
-        val updatedRequest = request
+        val updatedRequest = resolvedRequest
             .withSession(session)
             .markGrantTypeHandled(GrantType.PreAuthorizedCode.value)
             .grantScopes(consumed.grantedScopes)
@@ -98,13 +155,22 @@ class PreAuthorizedCodeTokenEndpoint(
         } else {
             existingClient
         }
-        val clientRequest = updatedRequest.withClient(clientToUse)
+        val authenticatedSession = session.withClientAuthentication(
+            request.authenticatedClient, anonymousPreAuthorizedAccess = clientId.isBlank(),
+        )
+        val clientRequest = updatedRequest.withClient(clientToUse).withSession(authenticatedSession)
 
-        val sessionExpiresAt = session.expiresAt[id.walt.openid4vci.TokenType.ACCESS_TOKEN]
-        val expiresAt = sessionExpiresAt ?: (Clock.System.now() + 3600.seconds)
+        val credentialAuthorization = options.credentialAuthorizationResolver?.invoke(clientRequest, null)
+        val deadline = credentialAuthorization?.issuanceDeadline
+        val sessionExpiresAt = deadline?.let { minOf(it, Clock.System.now() + DEFAULT_ACCESS_TOKEN_LIFETIME_SECONDS.seconds) } ?: session.expiresAt[TokenType.ACCESS_TOKEN]
+        val expiresAt = sessionExpiresAt ?: (Clock.System.now() + DEFAULT_ACCESS_TOKEN_LIFETIME_SECONDS.seconds)
 
         val subject = session.subject?.takeIf { it.isNotBlank() }
-            ?: return AccessTokenResponseResult.Failure(OAuthError("invalid_request", "subject is required in session"))
+            ?: return AccessTokenResponseResult.Failure(
+                resolvedRequest,
+                OAuthError(OAuthErrorCodes.INVALID_REQUEST, "subject is required in session"),
+            )
+
 
         val claims = defaultAccessTokenClaims(
             subject = subject,
@@ -113,36 +179,96 @@ class PreAuthorizedCodeTokenEndpoint(
             scopes = clientRequest.grantedScopes,
             expiresAt = expiresAt,
             additional = buildMap {
-                put("client_id", clientId)
+                credentialAuthorization?.let { putAll(it.tokenClaims()) }
+                clientId.takeIf { it.isNotBlank() }?.let { put("client_id", it) }
                 put("pre_authorized_code", code)
+                consumed.issuanceSessionId?.let { put("issuance_session_id", it) }
+                putAll(authenticatedSession.clientAuthenticationClaims())
+                putAll(clientRequest.dpopAccessTokenClaims())
             },
         )
 
-        val accessToken = tokenService.createAccessToken(claims)
-
-        val extra = buildMap<String, Any?> {
-            if (clientRequest.grantedScopes.isNotEmpty()) {
-                put("scope", clientRequest.grantedScopes.joinToString(" "))
-            }
-            consumed.credentialNonce?.let { put("c_nonce", it) }
-            consumed.credentialNonceExpiresAt?.let { expiresAt ->
-                put("c_nonce_expires_in", computeRemainingSeconds(expiresAt))
-            }
+        val accessToken = accessTokenIssuer.issue(claims)
+        val refreshIssuer = clientRequest.issClaim ?: clientId.takeIf { it.isNotBlank() }
+        val refreshToken = refreshIssuer?.let { issuer ->
+            issueRefreshToken(
+                request = clientRequest,
+                credentialAuthorization = credentialAuthorization,
+                accessToken = accessToken,
+                session = deadline?.let { authenticatedSession.withExpiresAt(TokenType.REFRESH_TOKEN, it).withExpiresAt(TokenType.ACCESS_TOKEN, expiresAt) } ?: authenticatedSession,
+                subject = subject,
+                issuer = issuer,
+                clientId = clientId.takeIf { it.isNotBlank() },
+                grantedScopes = clientRequest.grantedScopes,
+                grantedAudience = consumed.grantedAudience,
+                sessionId = consumed.issuanceSessionId,
+            )
         }
 
-        // If no explicit session expiry is configured, return the spec-default lifetime as exact 3600.
+        val scope = clientRequest.grantedScopes.takeIf { it.isNotEmpty() }?.joinToString(" ")
+        // If no explicit session expiry is configured, return the default lifetime exactly.
         // If an explicit expiry exists, return the real remaining lifetime from now.
-        val expiresIn = if (sessionExpiresAt == null) 3600L else computeRemainingSeconds(expiresAt)
+        val expiresIn = if (sessionExpiresAt == null) {
+            DEFAULT_ACCESS_TOKEN_LIFETIME_SECONDS
+        } else {
+            computeRemainingSeconds(expiresAt)
+        }
 
         return AccessTokenResponseResult.Success(
             request = clientRequest,
-            AccessTokenResponse(
+            credentialAuthorization = credentialAuthorization,
+            response = AccessTokenResponse(
                 accessToken = accessToken,
-                tokenType = id.walt.openid4vci.core.TOKEN_TYPE_BEARER,
+                tokenType = clientRequest.accessTokenType(),
                 expiresIn = expiresIn,
-                extra = extra,
+                refreshToken = refreshToken,
+                scope = scope,
             ),
         )
+    }
+
+    private suspend fun issueRefreshToken(
+        credentialAuthorization: TokenCredentialAuthorization?,
+        request: AccessTokenRequest,
+        accessToken: String,
+        session: Session,
+        subject: String,
+        issuer: String,
+        clientId: String?,
+        grantedScopes: Set<String>,
+        grantedAudience: Set<String>,
+        sessionId: String?,
+    ): String {
+        val refreshTokenExpiresAt = session.expiresAt[TokenType.REFRESH_TOKEN]
+            ?: (Clock.System.now() + refreshTokenLifetimeSeconds.seconds)
+        val refreshSession = session.copy().withExpiresAt(TokenType.REFRESH_TOKEN, refreshTokenExpiresAt)
+        val refreshToken = refreshTokenIssuer.issue(
+            RefreshTokenGenerationRequest(
+                issuer = issuer,
+                subject = subject,
+                clientId = clientId,
+                scopes = grantedScopes,
+                expiresAt = refreshTokenExpiresAt,
+                sessionId = sessionId ?: refreshSession.customAttributes["issuance_session_id"],
+            )
+        )
+
+        refreshTokenRepository.save(
+            DefaultRefreshTokenRecord(
+                tokenSignature = refreshTokenIssuer.signature(refreshToken),
+                accessTokenRequest = request.sanitizeForStorage(),
+                accessTokenSignature = accessTokenIssuer.signature(accessToken),
+                clientId = clientId,
+                grantedScopes = grantedScopes,
+                grantedAudience = grantedAudience,
+                session = refreshSession,
+                expiresAt = refreshTokenExpiresAt,
+                grantedAuthorizationDetails = credentialAuthorization?.authorizationDetails,
+                dpopJwkThumbprint = request.refreshTokenDpopBinding(),
+            ),
+        )
+
+        return refreshToken
     }
 
     private fun computeRemainingSeconds(expiresAt: Instant): Long {

@@ -25,7 +25,13 @@ class StatusPolicy : CredentialWrapperValidatorPolicy() {
 
     override val name = "credential-status"
     override val description = "Verifies Credential Status"
-    override val supportedVCFormats = setOf(VCFormat.jwt_vc, VCFormat.jwt_vc_json, VCFormat.ldp_vc, VCFormat.sd_jwt_vc)
+    override val supportedVCFormats = setOf(
+        VCFormat.jwt_vc,
+        VCFormat.jwt_vc_json,
+        VCFormat.ldp_vc,
+        VCFormat.sd_jwt_vc,
+        VCFormat.mso_mdoc,
+    )
 
     @Transient
     @Contextual
@@ -39,6 +45,6 @@ class StatusPolicy : CredentialWrapperValidatorPolicy() {
         requireNotNull(args) { "args required" }
         require(args is JsonElement) { "args must be JsonElement" }
         val arguments = argumentParser.parse(args)
-        return verifyWithAttributes(data, arguments)
+        return verifyWithAttributes(data, arguments, context)
     }
 }

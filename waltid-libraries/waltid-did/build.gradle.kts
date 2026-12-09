@@ -1,18 +1,14 @@
 plugins {
-    id("waltid.multiplatform.library")
+    id("waltid.full.library")
     id("waltid.publish.maven")
 }
 
 group = "id.walt.did"
 
 
-fun getSetting(name: String) = providers.gradleProperty(name).orNull.toBoolean()
-val enableIosBuild = getSetting("enableIosBuild")
-
 kotlin {
-    applyDefaultHierarchyTemplate()
 
-    js(IR) {
+    js {
         outputModuleName = "dids"
     }
 
@@ -29,6 +25,9 @@ kotlin {
             // Ktor client
             implementation(identityLibs.bundles.waltid.ktor.client)
 
+            // Web data fetching (provides platform-correct HTTP engine selection + TLS 1.3 on JVM)
+            implementation(project(":waltid-libraries:web:waltid-web-data-fetching"))
+
             // Coroutines
             implementation(identityLibs.kotlinx.coroutines.core)
 
@@ -37,9 +36,10 @@ kotlin {
 
             // Crypto
             api(project(":waltid-libraries:crypto:waltid-crypto"))
+            api(project(":waltid-libraries:crypto:waltid-crypto2"))
 
             // Encodings
-            implementation("net.thauvin.erik.urlencoder:urlencoder-lib:1.6.0")
+            implementation(identityLibs.url.encoder)
 
             // Logging
             implementation(identityLibs.oshai.kotlinlogging)
@@ -48,12 +48,15 @@ kotlin {
             implementation(kotlin("test"))
             implementation(identityLibs.kotlinx.coroutines.test)
         }
+        val jvmAndroidMain = getByName("jvmAndroidMain") {
+            dependencies {
+                // Json canonicalization
+                implementation(identityLibs.java.json.canonicalization)
+            }
+        }
         jvmMain.dependencies {
             // Ktor client
-            implementation(identityLibs.ktor.client.okhttp)
-
-            // Json canonicalization
-            implementation("io.github.erdtman:java-json-canonicalization:1.1")
+            implementation(identityLibs.ktor.client.java)
 
             // Multiformat
             // implementation("com.github.multiformats:java-multibase:v1.1.1")
@@ -73,11 +76,8 @@ kotlin {
         jsMain.dependencies {
             implementation(identityLibs.ktor.client.js)
 
-            implementation(npm("canonicalize", "2.0.0"))
-            implementation(npm("uuid", "9.0.1"))
-        }
-        if (enableIosBuild) {
-            iosMain.dependencies { }
+            implementation(npm("canonicalize", identityLibs.versions.canonicalize.npm.get()))
+            implementation(npm("uuid", identityLibs.versions.uuid.npm.get()))
         }
     }
 }

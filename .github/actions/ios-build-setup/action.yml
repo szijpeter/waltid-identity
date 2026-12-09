@@ -9,7 +9,7 @@ runs:
   using: "composite"
   steps:
     - name: Cache Konan dependencies
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: ~/.konan
         key: konan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.gradle*', '**/gradle.properties', '**/gradle-wrapper.properties') }}
@@ -17,19 +17,8 @@ runs:
           konan-${{ runner.os }}-${{ runner.arch }}-
           konan-${{ runner.os }}-
 
-    - name: Cache CocoaPods
-      uses: actions/cache@v4
-      with:
-        path: |
-          ~/.cocoapods/repos
-          ./Pods
-          ~/Library/Caches/CocoaPods
-        key: pods-${{ runner.os }}-${{ hashFiles('**/Podfile.lock', '**/Podfile') }}
-        restore-keys: |
-          pods-${{ runner.os }}-
-
     - name: Cache Homebrew
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: |
           ~/Library/Caches/Homebrew
@@ -38,13 +27,11 @@ runs:
         restore-keys: |
           brew-${{ runner.os }}-${{ runner.arch }}-
 
-    - name: Update CocoaPods
-      uses: walt-id/waltid-identity/.github/actions/cocoapods-setup@805da89c85d4e64ce20c495aa69d0a18d0f7168b
-
     - name: Install and run KDoctor
-      uses: walt-id/waltid-identity/.github/actions/install-and-run-kdoctor@94f207f4e29487705df200318f624842efcc8d95
+      uses: ./waltid-identity/.github/actions/install-and-run-kdoctor
 
     - name: Enable iOS build
-      uses: walt-id/waltid-identity/.github/actions/enable-ios-build@44512a55c75a4296ccb833492c574f24a52f9c8f
+      uses: ./waltid-identity/.github/actions/set-properties
       with:
-        gradle-properties-path: ${{ inputs.gradle-properties-path }}
+        file: ${{ inputs.gradle-properties-path }}
+        properties: 'enableIosBuild=true'

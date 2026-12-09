@@ -1,7 +1,9 @@
 package id.walt.webwallet
 
 import id.walt.commons.config.list.DevModeConfig
+import id.walt.verifier.openid.transactiondata.TransactionDataProfilesConfig
 import id.walt.commons.featureflag.BaseFeature
+import id.walt.commons.featureflag.CommonsFeatureCatalog
 import id.walt.commons.featureflag.OptionalFeature
 import id.walt.commons.featureflag.ServiceFeatureCatalog
 import id.walt.webwallet.config.*
@@ -68,8 +70,16 @@ object FeatureCatalog : ServiceFeatureCatalog {
         default = false
     )
 
+    val transactionDataProfilesFeature = OptionalFeature(
+        name = "transaction-data-profiles",
+        description = "Transaction data type profiles for OpenID4VP",
+        config = TransactionDataProfilesConfig::class,
+        default = true
+    )
+
     override val baseFeatures = listOf(
-        databaseFeature
+        databaseFeature,
+        CommonsFeatureCatalog.networkFetchGuardFeature,
     )
     override val optionalFeatures = listOf(
         devModeFeature,
@@ -89,5 +99,6 @@ object FeatureCatalog : ServiceFeatureCatalog {
         didWebRegistry,
         x5cAuthFeature,
         externalSignatureEndpointsFeature,
+        transactionDataProfilesFeature,
     )
 }

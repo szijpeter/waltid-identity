@@ -1,11 +1,19 @@
 package id.waltid.openid4vci.wallet.authorization
 
+import id.walt.openid4vci.metadata.oauth.AuthorizationServerMetadata
 import id.waltid.openid4vci.wallet.oauth.ClientConfiguration
 import io.ktor.http.*
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlin.test.assertTrue
+import kotlin.test.assertFalse
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
-import kotlin.test.assertTrue
+import kotlin.test.assertFailsWith
 
 class AuthorizationRequestBuilderTest {
 
@@ -32,8 +40,9 @@ class AuthorizationRequestBuilderTest {
         assertEquals("test-client", params["client_id"])
         assertEquals("https://wallet.example.com/callback", params["redirect_uri"])
         assertNotNull(params["state"])
-        assertNotNull(params["authorization_details"])
-        assertTrue(params["authorization_details"]!!.contains("test_config"))
+        val authorizationDetail = authorizationDetail(params)
+        assertEquals("openid_credential", authorizationDetail["type"]?.jsonPrimitive?.content)
+        assertEquals("test_config", authorizationDetail["credential_configuration_id"]?.jsonPrimitive?.content)
     }
 
     @Test
@@ -44,10 +53,10 @@ class AuthorizationRequestBuilderTest {
             usePKCE = true
         )
 
-        assertNotNull(request.pkceData)
+        val pkceData = assertNotNull(request.pkceData)
         val url = Url(request.url)
         val params = url.parameters
-        assertEquals(request.pkceData!!.codeChallenge, params["code_challenge"])
+        assertEquals(pkceData.codeChallenge, params["code_challenge"])
         assertEquals("S256", params["code_challenge_method"])
     }
 
@@ -77,7 +86,139 @@ class AuthorizationRequestBuilderTest {
         assertEquals("code", params["response_type"])
         assertEquals("test-client", params["client_id"])
         assertNotNull(params["authorization_details"])
-        assertNotNull(pkce)
-        assertEquals(pkce!!.codeChallenge, params["code_challenge"])
+        assertEquals(
+            "openid_credential",
+            authorizationDetail(params["authorization_details"]!!)["type"]?.jsonPrimitive?.content,
+        )
+        val pkceData = assertNotNull(pkce)
+        assertEquals(pkceData.codeChallenge, params["code_challenge"])
+    }
+
+    @Test
+    fun `pushed authorization requests use fresh nonces separate from state`() {
+        val first = builder.buildPushedAuthorizationRequestState("pid", scope = "eu.europa.ec.eudi.pid.1")
+        val second = builder.buildPushedAuthorizationRequestState("pid", scope = "eu.europa.ec.eudi.pid.1")
+
+        val firstNonce = assertNotNull(first.parameters["nonce"], "Missing authorization nonce")
+        val secondNonce = assertNotNull(second.parameters["nonce"], "Missing authorization nonce")
+        assertTrue(firstNonce.isNotBlank())
+        assertTrue(secondNonce.isNotBlank())
+        assertNotEquals(first.state, firstNonce)
+        assertNotEquals(second.state, secondNonce)
+        assertNotEquals(firstNonce, secondNonce)
+    }
+
+    @Test
+    fun dpopJktIsIncludedInDirectAndPushedAuthorizationRequests() {
+        val thumbprint = "thumbprint-value"
+        val direct = builder.buildAuthorizationRequest(
+            authorizationEndpoint = endpoint,
+            credentialConfigurationId = "test_config",
+            dpopJkt = thumbprint,
+        )
+        assertEquals(thumbprint, Url(direct.url).parameters["dpop_jkt"])
+
+        val pushed = builder.buildPushedAuthorizationRequest(
+            credentialConfigurationId = "test_config",
+            dpopJkt = thumbprint,
+        )
+        assertEquals(thumbprint, pushed.first["dpop_jkt"])
+    }
+
+    @Test
+    fun authorizationDetailsContainEveryOfferedCredentialConfiguration() {
+        val request = builder.buildAuthorizationRequestForCredentialConfigurations(
+            authorizationEndpoint = endpoint,
+            credentialConfigurationIds = listOf("sd-jwt", "mdoc", "jwt-vc"),
+        )
+
+        val details = Json.parseToJsonElement(
+            Url(request.url).parameters["authorization_details"]!!
+        ).jsonArray
+        assertEquals(
+            listOf("sd-jwt", "mdoc", "jwt-vc"),
+            details.map { it.jsonObject["credential_configuration_id"]!!.jsonPrimitive.content },
+        )
+    }
+
+    @Test
+    fun rejectsAuthorizationServerThatOnlySupportsPlainPkce() {
+        val metadata = Json.decodeFromString<AuthorizationServerMetadata>(
+            """{"issuer":"https://auth.example.com","authorization_endpoint":"https://auth.example.com/authorize","token_endpoint":"https://auth.example.com/token","response_types_supported":["code"],"code_challenge_methods_supported":["plain"]}"""
+        )
+
+        assertFailsWith<IllegalStateException> {
+            builder.buildAuthorizationRequest(
+                authorizationEndpoint = endpoint,
+                credentialConfigurationId = "test_config",
+                metadata = metadata,
+            )
+        }
+    }
+
+    private fun authorizationDetail(params: Parameters) =
+        authorizationDetail(params["authorization_details"]!!)
+
+    private fun authorizationDetail(authorizationDetails: String) =
+        Json.parseToJsonElement(authorizationDetails).jsonArray.single().jsonObject
+
+    /**
+     * OID4VCI 1.0 Section 5.1.1: `locations` MUST be present and equal the Credential Issuer
+     * Identifier once the issuer advertises `authorization_servers`. The field was modelled but never
+     * populated, so the suite rejected every authorization request with
+     * "openid_credential authorization_details entry is missing 'locations'".
+     */
+    @Test
+    fun `authorization details carry locations when the issuer advertises authorization servers`() {
+        val issuer = "https://issuer.example/vci"
+        val builder = AuthorizationRequestBuilder(
+            ClientConfiguration("wallet", listOf("https://wallet.example/cb"))
+        )
+
+        val pushed = builder.buildPushedAuthorizationRequestStateForCredentialConfigurations(
+            credentialConfigurationIds = listOf("pid"),
+            credentialIssuerLocations = listOf(issuer),
+        )
+        val withLocations = pushed.parameters.getValue("authorization_details")
+        assertTrue(
+            """"locations":["$issuer"]""" in withLocations.replace(" ", ""),
+            "expected locations in $withLocations",
+        )
+
+        // Omitted when the issuer implies a single authorization server, where it is optional.
+        val without = builder.buildPushedAuthorizationRequestStateForCredentialConfigurations(
+            credentialConfigurationIds = listOf("pid"),
+        ).parameters.getValue("authorization_details")
+        assertFalse("locations" in without, "expected no locations in $without")
+    }
+
+    /**
+     * OID4VCI 1.0 Section 5.1.2 defines `authorization_details` and `scope` as alternative ways to
+     * request a credential. Sending both leaves the authorization server to guess, and a server
+     * driving the scope-based profile (HAIP fixes `authorization_request_type=simple`) rejects the
+     * surplus `authorization_details` as an unexpected parameter.
+     */
+    @Test
+    fun `a scope replaces authorization details rather than accompanying it`() {
+        val builder = AuthorizationRequestBuilder(
+            ClientConfiguration("wallet", listOf("https://wallet.example/cb"))
+        )
+
+        val withScope = builder.buildPushedAuthorizationRequestStateForCredentialConfigurations(
+            credentialConfigurationIds = listOf("pid"),
+            scope = "eu.europa.ec.eudi.pid.1",
+        ).parameters
+        assertEquals("eu.europa.ec.eudi.pid.1", withScope["scope"])
+        assertFalse(
+            withScope.containsKey("authorization_details"),
+            "scope and authorization_details are alternatives, got $withScope",
+        )
+
+        // Default stays RAR: authorization_details, no scope.
+        val withoutScope = builder.buildPushedAuthorizationRequestStateForCredentialConfigurations(
+            credentialConfigurationIds = listOf("pid"),
+        ).parameters
+        assertTrue(withoutScope.containsKey("authorization_details"))
+        assertFalse(withoutScope.containsKey("scope"))
     }
 }

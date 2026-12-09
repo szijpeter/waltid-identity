@@ -8,7 +8,21 @@ plugins {
 
 group = "id.walt"
 
+kotlin {
+    compilerOptions {
+        allWarningsAsErrors.set(true)
+    }
+}
+
+val exampleIaca = configurations.create("exampleIaca") { isCanBeConsumed = false }
+
+tasks.processResources {
+    from(exampleIaca) { into("verifier-examples") }
+}
+
 dependencies {
+    add(exampleIaca.name, project(path = ":waltid-services:waltid-issuer-api", configuration = "exampleIaca"))
+
     api(project(":waltid-services:waltid-service-commons"))
 
     /* -- KTOR -- */
@@ -35,7 +49,7 @@ dependencies {
     implementation(identityLibs.ktor.client.serialization)
     implementation(identityLibs.ktor.client.content.negotiation)
     implementation(identityLibs.ktor.client.json)
-    implementation(identityLibs.ktor.client.okhttp)
+    implementation(identityLibs.ktor.client.java)
     implementation(identityLibs.ktor.client.logging)
 
 
@@ -58,10 +72,10 @@ dependencies {
     implementation(identityLibs.klogging)
     implementation(identityLibs.slf4j.klogging)
 
-    implementation(identityLibs.ktor.client.okhttp)
+    implementation(identityLibs.ktor.client.java)
 
     // Crypto
-    implementation("org.cose:cose-java:1.1.1-WALT-SNAPSHOT")
+    implementation(identityLibs.java.cose)
     implementation(identityLibs.nimbus.jose.jwt)
 
     // Test

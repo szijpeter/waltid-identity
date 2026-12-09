@@ -2,7 +2,9 @@
 
 package id.walt.verifier2.data
 
+import id.walt.verifier.openid.transactiondata.TransactionDataObjectsSerializer
 import id.walt.crypto.keys.DirectSerializedKey
+import id.walt.crypto.keys.Key
 import id.walt.crypto.keys.KeyManager
 import id.walt.dcql.models.ClaimsQuery
 import id.walt.dcql.models.CredentialFormat
@@ -12,12 +14,20 @@ import id.walt.dcql.models.meta.MsoMdocMeta
 import id.walt.dcql.models.meta.NoMeta
 import id.walt.ktornotifications.core.KtorSessionNotifications
 import id.walt.verifier.openid.models.authorization.ClientMetadata
+import id.walt.verifier.openid.models.authorization.VerifierInfoItem
+import id.walt.verifier.openid.models.openid.OpenID4VPResponseType
 import id.walt.verifier2.data.Verification2Session.DefinedVerificationPolicies
 import id.walt.verifier2.utils.UrlUtils
+import io.ktor.http.Url
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.JsonClassDiscriminator
+import kotlinx.serialization.json.JsonObject
+import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Instant
 
 /**
  * Defines all properties common to every flow.
@@ -25,11 +35,34 @@ import kotlinx.serialization.json.JsonClassDiscriminator
 @Serializable
 data class GeneralFlowConfig(
     @SerialName("dcql_query") val dcqlQuery: DcqlQuery? = null,
+    val requestedElements: AnnexCDocTypeToRequestedElements? = null,
 
     @SerialName("signed_request") val signedRequest: Boolean = false,
+    /** Sign then encrypt the Request Object to the wallet's POST-supplied key. Requires a URL-based flow. */
+    @SerialName("encrypted_request") val encryptedRequest: Boolean = false,
     @SerialName("encrypted_response") val encryptedResponse: Boolean = false,
 
     val notifications: KtorSessionNotifications? = null,
+
+    /** Allow further presentations until expiry. False consumes the session after its first success. Ignored when [sessionUsage] is set. */
+    val reattemptable: Boolean = true,
+
+    /** Expiration duration in ISO-8601 duration format. Used to calculate expiration date. */
+    @SerialName("expiration_duration") val expirationDuration: Duration? = null,
+    /** Expiration date (takes precedence over expiration_duration if both set) */
+    @SerialName("expiration_date") val expirationDate: Instant? =
+        expirationDuration?.let { Clock.System.now().plus(it) },
+
+    /**
+     * How long to keep this session once it has been used, in ISO-8601 duration format.
+     *
+     * Overrides the verifier's configured retention. Omit both to use that, which is what deployments should
+     * normally do - a retention obligation belongs to the deployment, not to whoever opens a session.
+     */
+    @SerialName("retention_duration") val retentionDuration: Duration? = null,
+    /** Retention date (takes precedence over retention_duration if both set) */
+    @SerialName("retention_date") val retentionDate: Instant? =
+        retentionDuration?.let { Clock.System.now().plus(it) },
 
     val policies: DefinedVerificationPolicies = DefinedVerificationPolicies(),
 
@@ -42,10 +75,21 @@ data class GeneralFlowConfig(
     /** request signing key */
     val key: DirectSerializedKey? = null,
     /** certificate chain for signed request */
-    val x5c: List<String>? = null
+    val x5c: List<String>? = null,
+
+    @SerialName("verifier_info") val verifierInfo: List<VerifierInfoItem>? = null,
+
+    /** Overrides reattemptable. Omitted preserves its existing single-success or reusable behavior. */
+    @SerialName("session_usage") val sessionUsage: VerificationSessionUsage? = null,
+
+    /** Attester-issued JWT carried in the signed request's jwt header (OpenID4VP 1.0 section 12). */
+    @SerialName("verifier_attestation") val verifierAttestation: String? = null,
 ) {
     init {
-        // Verify if DCQL Query is correct
+        require(dcqlQuery == null || requestedElements == null) { "Use either dcql_query or requestedElements, not both." }
+
+        // OpenID4VP caller-supplied DCQL only. Annex C synthesizes an internal query from
+        // requestedElements and must not be subjected to OpenID4VP identifier rules.
         dcqlQuery?.precheck()
     }
 }
@@ -69,6 +113,49 @@ sealed interface VerificationSessionSetup {
     val core: GeneralFlowConfig
 }
 
+/**
+ * DCQL used for session matching. OpenID4VP flows use the caller-supplied query (prechecked).
+ * Annex C uses an internal adapter built from `requestedElements`, which is not an OpenID4VP query.
+ */
+internal val VerificationSessionSetup.sessionDcqlQuery: DcqlQuery?
+    get() = when (this) {
+        is DcApiAnnexCFlowSetup -> generatedDcqlQuery
+        else -> core.dcqlQuery
+    }
+
+/**
+ * Persist the effective signing key on the session setup so `request_uri_method=post`
+ * can re-sign with `wallet_nonce` (OID4VP 1.0 §5.6). Keys resolved via KMS
+ * `keyReference` are otherwise only passed as a create-time argument and lost.
+ */
+fun VerificationSessionSetup.withCoreKeyIfMissing(key: Key): VerificationSessionSetup {
+    if (core.key != null) return this
+    val newCore = core.copy(key = DirectSerializedKey(key))
+    return when (this) {
+        is ExternalReaderFlowSetup -> copy(core = newCore)
+        is CrossDeviceFlowSetup -> copy(core = newCore)
+        is SameDeviceFlowSetup -> copy(core = newCore)
+        is DcApiAnnexDFlowSetup -> copy(core = newCore)
+        is DcApiAnnexCFlowSetup -> copy(coreFlow = coreFlow.copy(key = DirectSerializedKey(key)))
+    }
+}
+
+internal fun VerificationSessionSetup.publicView(): VerificationSessionSetup = when (this) {
+    is ExternalReaderFlowSetup -> copy(core = core.publicView())
+    is CrossDeviceFlowSetup -> copy(core = core.publicView())
+    is SameDeviceFlowSetup -> copy(core = core.publicView())
+    is DcApiAnnexDFlowSetup -> copy(core = core.publicView())
+    is DcApiAnnexCFlowSetup -> copy(
+        coreFlow = coreFlow.publicView(),
+    )
+}
+
+private fun GeneralFlowConfig.publicView(): GeneralFlowConfig = copy(
+    notifications = notifications?.withoutCredentials(),
+    policies = policies.publicView(),
+    key = null,
+)
+
 /** Flows that use URLs*/
 sealed interface UrlBearingDeviceFlowSetup : VerificationSessionSetup {
     val urlConfig: UrlConfig
@@ -76,9 +163,36 @@ sealed interface UrlBearingDeviceFlowSetup : VerificationSessionSetup {
 
 @Serializable
 data class OpenId4VPConfig(
-    // List of base64url encoded JSON strings
-    val transactionData: List<String>? = null
-)
+    @Serializable(with = TransactionDataObjectsSerializer::class)
+    val transactionData: List<JsonObject>? = null,
+    val responseType: OpenID4VPResponseType = OpenID4VPResponseType.VP_TOKEN,
+    val scope: String? = null,
+    @SerialName("id_token_type") val idTokenType: String? = null,
+    /**
+     * JWS algorithm the Wallet must use for the Self-Issued ID Token.
+     * Defaults to [id.walt.verifier.openid.models.authorization.ClientMetadata.DEFAULT_ID_TOKEN_SIGNED_RESPONSE_ALG]
+     * and must be one the holder key can actually produce - the Wallet enforces the requested algorithm.
+     */
+    @SerialName("id_token_signed_response_alg") val idTokenSignedResponseAlg: String? = null,
+) {
+    init {
+        if (responseType == OpenID4VPResponseType.VP_TOKEN_ID_TOKEN) {
+            require(scope?.split(' ')?.contains("openid") == true) {
+                "scope must contain openid for response_type=vp_token id_token"
+            }
+            require(idTokenType == "subject_signed") {
+                "id_token_type must be subject_signed for response_type=vp_token id_token"
+            }
+        } else {
+            require(idTokenSignedResponseAlg == null) {
+                "id_token_signed_response_alg only applies to response_type=vp_token id_token"
+            }
+        }
+        require(idTokenSignedResponseAlg?.isNotBlank() != false) {
+            "id_token_signed_response_alg must not be blank"
+        }
+    }
+}
 
 /** Allow exposing certain OpenID4VP specific options */
 sealed interface OpenID4VP1FlowSetup : VerificationSessionSetup {
@@ -99,6 +213,10 @@ data class CrossDeviceFlowSetup(
     // Properties unique to this flow
     val redirects: Verification2Session.VerificationSessionRedirects? = null // Optional final redirect
 ) : UrlBearingDeviceFlowSetup, OpenID4VP1FlowSetup {
+    init {
+        require(core.requestedElements == null) { "requestedElements is only supported for ISO 18013-7 DC API. Use dcql_query for OpenID4VP flows." }
+    }
+
     companion object {
 
         private val BASE_EXAMPLE = CrossDeviceFlowSetup(
@@ -107,7 +225,7 @@ data class CrossDeviceFlowSetup(
                 dcqlQuery = DcqlQuery(listOf(CredentialQuery("stub", CredentialFormat.AC_VP, meta = NoMeta)))
             ), urlConfig = UrlConfig(
             ), redirects = Verification2Session.VerificationSessionRedirects(
-                successRedirectUri = "https://example.com/success", errorRedirectUri = "https://example.com/not-successful"
+                successRedirectUri = Url("https://example.com/success"), errorRedirectUri = io.ktor.http.Url("https://example.com/not-successful")
             )
         )
 
@@ -123,9 +241,15 @@ data class CrossDeviceFlowSetup(
             )
         )
 
-        val EXAMPLE_ISO_PID: VerificationSessionSetup = BASE_EXAMPLE.copy(
+        val EXAMPLE_EUDI_PID: VerificationSessionSetup = BASE_EXAMPLE.copy(
             core = BASE_EXAMPLE.core.copy(
-                dcqlQuery = DcqlQuery.DcqlQueryExamples.EXAMPLE_ISO_PID
+                dcqlQuery = DcqlQuery.DcqlQueryExamples.EXAMPLE_EUDI_PID
+            )
+        )
+
+        val EXAMPLE_SDJWT_OR_ISO_PID: VerificationSessionSetup = BASE_EXAMPLE.copy(
+            core = BASE_EXAMPLE.core.copy(
+                dcqlQuery = DcqlQuery.DcqlQueryExamples.EXAMPLE_SDJWT_OR_ISO_PID
             )
         )
     }
@@ -133,18 +257,26 @@ data class CrossDeviceFlowSetup(
 
 /**
  * Same-Device (Redirecting to Wallet on the same device, e.g. phone)
- * Requires a specific redirect URI for the Wallet to return the user to.
+ * Uses direct_post or direct_post.jwt, then returns the user through the configured redirects.
  */
 @Serializable
 @SerialName("same_device")
 data class SameDeviceFlowSetup(
-    override val core: GeneralFlowConfig,
-    override val urlConfig: UrlConfig,
+    @SerialName("core_flow") override val core: GeneralFlowConfig,
+    @SerialName("url_config") override val urlConfig: UrlConfig = UrlConfig(),
     override val openid: OpenId4VPConfig? = null,
 
     // Property unique to this flow
     val redirects: Verification2Session.VerificationSessionRedirects // Required for final redirect
-) : UrlBearingDeviceFlowSetup, OpenID4VP1FlowSetup
+) : UrlBearingDeviceFlowSetup, OpenID4VP1FlowSetup {
+    init {
+        val successRedirect = requireNotNull(redirects.successRedirectUri) { "same_device requires redirects.success_redirect_uri." }
+        require("response_code" !in successRedirect.parameters) {
+            "same_device redirects.success_redirect_uri must not contain the reserved response_code parameter."
+        }
+        require(core.requestedElements == null) { "requestedElements is only supported for ISO 18013-7 DC API. Use dcql_query for OpenID4VP flows." }
+    }
+}
 
 /**
  * Annex D
@@ -152,9 +284,9 @@ data class SameDeviceFlowSetup(
  * Can be Standard or HAIP (High Assurance).
  */
 @Serializable
-@SerialName("dc_api")
+@SerialName("dc_api_openid4vp")
 data class DcApiAnnexDFlowSetup(
-    override val core: GeneralFlowConfig,
+    @SerialName("core_flow") override val core: GeneralFlowConfig,
     override val openid: OpenId4VPConfig? = null,
 
     // Properties unique to this flow:
@@ -162,6 +294,8 @@ data class DcApiAnnexDFlowSetup(
     val haip: Boolean = false,
 ) : VerificationSessionSetup, OpenID4VP1FlowSetup {
     init {
+        require(core.requestedElements == null) { "requestedElements is only supported for ISO 18013-7 DC API. Use dcql_query for OpenID4VP flows." }
+
         if (haip) {
             require(core.encryptedResponse) { "To be compliant with profile HAIP, encrypted response must be enabled. Set 'encryptedResponse' to be true (in GeneralFlowConfig)." }
         }
@@ -196,7 +330,7 @@ data class DcApiAnnexDFlowSetup(
 
                 key = DirectSerializedKey(KeyManager.resolveSerializedKeyBlocking("""{"type":"jwk","jwk":{"kty":"EC","d":"AEb4k1BeTR9xt2NxYZggdzkFLLUkhyyWvyUOq3qSiwA","crv":"P-256","kid":"_nd-T2YRYLSmuKkJZlRI641zrCIJLTpiHeqMwXuvdug","x":"G_TgBc0BkmMipiQ_6gkamIn3mmp7hcTrZuyrLTmknP0","y":"VkRMZdXYXSMff5AJLrnHiN0x5MV6u_8vrAcytGUe4z4"}}"""))
             ),
-            expectedOrigins = listOf("https://digital-credentials.walt.id"),
+            expectedOrigins = listOf("https://portal2.demo.walt.id"),
             haip = false
         )
         val EXAMPLE_UNSIGNED_ENCRYPTED_MDL = EX_UNSIGNED_UNENCRYPTED_MDL.copy(
@@ -241,7 +375,7 @@ data class DcApiAnnexDFlowSetup(
                     )
                 )
             ),
-            expectedOrigins = listOf("https://digital-credentials.walt.id"),
+            expectedOrigins = listOf("https://portal2.demo.walt.id"),
             haip = false
         )
         val EXAMPLE_SIGNED_ENCRYPTED_MDL = EXAMPLE_SIGNED_MDL.copy(
@@ -311,27 +445,61 @@ typealias AnnexCDocTypeToRequestedElements = Map<String, AnnexCNamespaceRequeste
 typealias AnnexCNamespaceRequestedElements = Map<String, List<String>>
 
 /**
+ * Internal matching adapter only. Doctypes are valid ISO identifiers and are used as
+ * query ids here; this must not run OpenID4VP [DcqlQuery.precheck].
+ */
+internal fun buildRequestedElementsDcqlQuery(
+    namespaceRequestedElements: AnnexCDocTypeToRequestedElements,
+): DcqlQuery {
+    require(namespaceRequestedElements.isNotEmpty()) {
+        "requestedElements cannot be empty"
+    }
+
+    val credentials = namespaceRequestedElements.entries
+
+    val dcqlIndividualQueries: List<CredentialQuery> = credentials.map { (docType, requestedElements) ->
+        CredentialQuery(
+            id = docType,
+            format = CredentialFormat.MSO_MDOC,
+            meta = MsoMdocMeta(doctypeValue = docType),
+            claims = requestedElements.entries.sortedBy { it.key }.flatMap { (namespace, elements) ->
+                elements.distinct().sorted().map { elementId ->
+                    ClaimsQuery(pathStrings = listOf(namespace, elementId))
+                }
+            }
+        )
+    }
+
+    return DcqlQuery(credentials = dcqlIndividualQueries)
+}
+
+
+/**
  * ISO 18013-7 Annex C (DC API) flow using the unified /verification-session endpoints.
  */
 // TODO: Not optimal with such custom logic
 @Serializable
-@SerialName("dc_api-annex-c")
+@SerialName("dc_api_18013_7")
 data class DcApiAnnexCFlowSetup(
-    @SerialName("core_flow") private val coreInput: GeneralFlowConfig? = null,
-    val requestedElements: AnnexCDocTypeToRequestedElements,
-    val origin: String,
+    @SerialName("core_flow") val coreFlow: GeneralFlowConfig,
+    val expectedOrigins: List<String>,
 ) : VerificationSessionSetup {
 
-    val generatedCore = buildAnnexCCore(requestedElements)
+    @Transient
+    val generatedDcqlQuery: DcqlQuery = buildRequestedElementsDcqlQuery(
+        requireNotNull(coreFlow.requestedElements) { "core_flow.requestedElements is required for ISO 18013-7 DC API" }
+    )
 
     init {
-        require(coreInput?.dcqlQuery == null || coreInput.dcqlQuery == generatedCore.dcqlQuery) { "Cannot use DCQL query for Annex C!" }
+        require(coreFlow.dcqlQuery == null) { "Cannot use DCQL query for Annex C!" }
+        require(expectedOrigins.size == 1) { "ISO 18013-7 DC API requires exactly one expected origin (at '$.expectedOrigins')" }
     }
 
-    override val core: GeneralFlowConfig =
-        coreInput?.copy(
-            dcqlQuery = generatedCore.dcqlQuery
-        ) ?: generatedCore
+    @Transient
+    val origin: String = expectedOrigins.single()
+
+    @Transient
+    override val core: GeneralFlowConfig = coreFlow
 
     init {
         val parsedOrigin = UrlUtils.checkDcApiOriginUrl(origin)
@@ -339,147 +507,124 @@ data class DcApiAnnexCFlowSetup(
         require(!parsedOrigin.nonComplexTrailingSlash) {
             "Your provided origin \"$origin\" has a trailing slash ('/' at the end), this will be silently dropped by OS handlers when using DC API. Remove the trailing slash to avoid errors."
         }
-
-        coreInput?.dcqlQuery?.let {
-            require(it == core.dcqlQuery) { "core_flow.dcql_query must match docType/requestedElements" }
-        }
-        coreInput?.policies?.let {
-            require(it == core.policies) { "core_flow.policies must match policies" }
-        }
     }
 
     companion object {
-        private fun buildAnnexCCore(
-            namespaceRequestedElements: AnnexCDocTypeToRequestedElements,
-        ): GeneralFlowConfig {
-            val credentials = namespaceRequestedElements.entries
-
-            val dcqlIndividualQueries: List<CredentialQuery> = credentials.map { (docType, requestedElements) ->
-                CredentialQuery(
-                    id = docType,
-                    format = CredentialFormat.MSO_MDOC,
-                    meta = MsoMdocMeta(doctypeValue = docType),
-                    claims = requestedElements.entries.sortedBy { it.key }.flatMap { (namespace, elements) ->
-                        elements.distinct().sorted().map { elementId ->
-                            ClaimsQuery(pathStrings = listOf(namespace, elementId))
-                        }
-                    }
-                )
-            }
-
-            val dcqlQuery = DcqlQuery(credentials = dcqlIndividualQueries)
-
-            return GeneralFlowConfig(
-                dcqlQuery = dcqlQuery
-            )
-        }
-
         val EXTENDED_MDL_EXAMPLE = DcApiAnnexCFlowSetup(
-            requestedElements = mapOf(
-                "org.iso.18013.5.1.mDL" to mapOf(
-                    "org.iso.18013.5.1" to listOf(
-                        "family_name",
-                        "given_name",
-                        "birth_date",
-                        "issue_date",
-                        "expiry_date",
-                        "issuing_country",
-                        "issuing_authority",
-                        "driving_privileges",
+            coreFlow = GeneralFlowConfig(
+                requestedElements = mapOf(
+                    "org.iso.18013.5.1.mDL" to mapOf(
+                        "org.iso.18013.5.1" to listOf(
+                            "family_name",
+                            "given_name",
+                            "birth_date",
+                            "issue_date",
+                            "expiry_date",
+                            "issuing_country",
+                            "issuing_authority",
+                            "driving_privileges",
 
-                        "age_birth_year",
-                        "age_over_18",
-                        "age_over_21",
-                        "age_over_65",
+                            "age_birth_year",
+                            "age_over_18",
+                            "age_over_21",
+                            "age_over_65",
 
-                        "issuing_jurisdiction",
-                        "nationality"
+                            "issuing_jurisdiction",
+                            "nationality"
+                        )
                     )
                 )
             ),
-            origin = "https://digital-credentials.walt.id"
+            expectedOrigins = listOf("https://portal2.demo.walt.id")
         )
 
         val EXTENDED_PHOTOID_EXAMPLE = DcApiAnnexCFlowSetup(
-            requestedElements = mapOf(
-                "org.iso.23220.photoid.1" to mapOf(
-                    "org.iso.23220.1" to listOf(
-                        "family_name",
-                        "family_name_viz",
-                        "given_name",
-                        "given_name_viz",
-                        "issue_date",
-                        "expiry_date",
-                        "issuing_authority_unicode",
-                        "issuing_country",
-                        "age_over_18",
-                        "age_over_21",
-                        "age_over_65",
-                        "age_birth_year",
-                        "portrait_capture_date",
-                        "birthplace",
-                        "name_at_birth",
-                        "resident_address",
-                        "resident_city",
-                        "resident_postal_code",
-                        "resident_country",
-                        "resident_city_latin1",
-                        "nationality",
-                        "document_number",
-                        "issuing_subdivision",
-                        "family_name_latin1",
-                        "given_name_latin1"
-                    ),
-                    "org.iso.23220.photoid.1" to listOf(
-                        "person_id",
-                        "birth_country",
-                        "birth_state",
-                        "birth_city",
-                        "administrative_number",
-                        "resident_street",
-                        "resident_house_number",
-                        "travel_document_type",
-                        "travel_document_number",
-                        "travel_document_mrz",
-                        "resident_state"
+            coreFlow = GeneralFlowConfig(
+                requestedElements = mapOf(
+                    "org.iso.23220.photoid.1" to mapOf(
+                        "org.iso.23220.1" to listOf(
+                            "family_name",
+                            "family_name_viz",
+                            "given_name",
+                            "given_name_viz",
+                            "issue_date",
+                            "expiry_date",
+                            "issuing_authority_unicode",
+                            "issuing_country",
+                            "age_over_18",
+                            "age_over_21",
+                            "age_over_65",
+                            "age_birth_year",
+                            "portrait_capture_date",
+                            "birthplace",
+                            "name_at_birth",
+                            "resident_address",
+                            "resident_city",
+                            "resident_postal_code",
+                            "resident_country",
+                            "resident_city_latin1",
+                            "nationality",
+                            "document_number",
+                            "issuing_subdivision",
+                            "family_name_latin1",
+                            "given_name_latin1"
+                        ),
+                        "org.iso.23220.photoid.1" to listOf(
+                            "person_id",
+                            "birth_country",
+                            "birth_state",
+                            "birth_city",
+                            "administrative_number",
+                            "resident_street",
+                            "resident_house_number",
+                            "travel_document_type",
+                            "travel_document_number",
+                            "travel_document_mrz",
+                            "resident_state"
+                        )
                     )
                 )
             ),
-            origin = "https://digital-credentials.walt.id",
+            expectedOrigins = listOf("https://portal2.demo.walt.id"),
         )
 
         val EXTENDED_PID_EXAMPLE = DcApiAnnexCFlowSetup(
-            requestedElements = mapOf(
-                "eu.europa.ec.eudi.pid.1" to mapOf(
-                    "eu.europa.ec.eudi.pid.1" to listOf(
-                        "family_name",
-                        "given_name",
-                        "birth_date",
-                        "age_birth_year",
-                        "age_over_18",
-                        "age_over_21",
-                        "age_over_65",
-                        "family_name_birth",
-                        "given_name_birth",
-                        "birth_place",
-                        "birth_country",
-                        "issuance_date",
-                        "expiry_date",
-                        "issuing_authority",
-                        "issuing_country"
+            coreFlow = GeneralFlowConfig(
+                requestedElements = mapOf(
+                    "eu.europa.ec.eudi.pid.1" to mapOf(
+                        "eu.europa.ec.eudi.pid.1" to listOf(
+                            "family_name",
+                            "given_name",
+                            "birth_date",
+                            "age_birth_year",
+                            "age_over_18",
+                            "age_over_21",
+                            "age_over_65",
+                            "family_name_birth",
+                            "given_name_birth",
+                            "birth_place",
+                            "birth_country",
+                            "issuance_date",
+                            "expiry_date",
+                            "issuing_authority",
+                            "issuing_country"
+                        )
                     )
                 )
             ),
-            origin = "https://digital-credentials.walt.id",
+            expectedOrigins = listOf("https://portal2.demo.walt.id"),
         )
 
         val MULTI_CREDENTIAL_EXAMPLE = DcApiAnnexCFlowSetup(
-            requestedElements = EXTENDED_MDL_EXAMPLE.requestedElements + EXTENDED_PHOTOID_EXAMPLE.requestedElements,
-            origin = "https://digital-credentials.walt.id",
+            coreFlow = GeneralFlowConfig(
+                requestedElements = EXTENDED_MDL_EXAMPLE.coreFlow.requestedElements!! +
+                    EXTENDED_PHOTOID_EXAMPLE.coreFlow.requestedElements!!
+            ),
+            expectedOrigins = listOf("https://portal2.demo.walt.id"),
         )
 
         val SIGNED_MDL_EXAMPLE = EXTENDED_MDL_EXAMPLE.copy(
-            coreInput = GeneralFlowConfig(
+            coreFlow = EXTENDED_MDL_EXAMPLE.coreFlow.copy(
 
                 signedRequest = true,
                 encryptedResponse = false,

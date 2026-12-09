@@ -3,6 +3,7 @@
 
 package id.walt.policies2.vp.policies
 
+import kotlin.ExperimentalUnsignedTypes
 import id.walt.cose.*
 import id.walt.credentials.examples.MdocsExamples
 import id.walt.mdoc.objects.digest.ValueDigest
@@ -13,6 +14,7 @@ import id.walt.mdoc.objects.elements.IssuerSignedItem
 import id.walt.mdoc.objects.mso.DeviceKeyInfo
 import id.walt.mdoc.objects.mso.MobileSecurityObject
 import id.walt.mdoc.objects.mso.ValidityInfo
+import id.walt.mdoc.verification.verifyIssuerSignedItemDigests
 import id.walt.verifier.openid.models.openid.OpenID4VPResponseMode
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -61,11 +63,44 @@ class IssuerSignedDataMdocVpPolicyTest {
         val result = policy.runPolicy(document, mso, dummyVerificationContext())
 
         assertTrue(result.success)
+        verifyIssuerSignedItemDigests(document, mso)
         val matchingDigest = result.results["matching_digest"]?.jsonObject
         assertNotNull(matchingDigest)
         val ids = matchingDigest[namespace]?.jsonArray
         assertNotNull(ids)
         assertTrue(JsonPrimitive(elementId) in ids)
+    }
+
+    @Test
+    fun shouldFailWhenMsoContainsDuplicateDigestIds() = runTest {
+        val namespace = "eu.europa.ec.eudi.pid.1"
+        val item = IssuerSignedItem(
+            digestId = 1u,
+            random = ByteArray(16) { 1 },
+            elementIdentifier = "given_name",
+            elementValue = CborString("Inga"),
+        )
+        val digest = ValueDigest.fromIssuerSignedItem(item, namespace, "SHA-256")
+        val mso = dummyMsoWithDigests(
+            docType = namespace,
+            digestAlgorithm = "SHA-256",
+            digests = mapOf(namespace to listOf(digest, digest)),
+        )
+        val document = Document(
+            docType = namespace,
+            issuerSigned = IssuerSigned.fromIssuerSignedItems(
+                namespacedItems = mapOf(namespace to listOf(item)),
+                issuerAuth = dummyIssuerAuth(),
+            ),
+            deviceSigned = null,
+        )
+
+        val result = IssuerSignedDataMdocVpPolicy().runPolicy(document, mso, dummyVerificationContext())
+
+        assertFalse(result.success)
+        assertFailsWith<IllegalArgumentException> {
+            verifyIssuerSignedItemDigests(document, mso)
+        }
     }
 
     @Test
@@ -149,6 +184,35 @@ class IssuerSignedDataMdocVpPolicyTest {
     }
 
 
+    @Test
+    fun duplicateDisclosedDigestIdIsRejected() = runTest {
+        val item = IssuerSignedItem(1u, ByteArray(16), "given_name", CborString("Inga"))
+        assertFalse(verifyItems(listOf(item, item), listOf(item)))
+    }
+
+    @Test
+    fun duplicateDisclosedElementIdentifierIsRejected() = runTest {
+        val first = IssuerSignedItem(1u, ByteArray(16), "given_name", CborString("Inga"))
+        val second = first.copy(digestId = 2u, elementValue = CborString("Another"))
+        assertFalse(verifyItems(listOf(first, second), listOf(first, second)))
+    }
+
+    @Test
+    fun disclosureOrderDoesNotChangeDigestVerification() = runTest {
+        val first = IssuerSignedItem(1u, ByteArray(16), "given_name", CborString("Inga"))
+        val second = first.copy(digestId = 2u, elementIdentifier = "family_name")
+        assertTrue(verifyItems(listOf(second, first), listOf(first, second)))
+    }
+
+    private suspend fun verifyItems(disclosed: List<IssuerSignedItem>, issued: List<IssuerSignedItem>): Boolean {
+        val namespace = "example.namespace"
+        val mso = dummyMsoWithDigests("example.document", "SHA-256", mapOf(namespace to
+            issued.map { ValueDigest.fromIssuerSignedItem(it, namespace, "SHA-256") }))
+        val document = Document("example.document", IssuerSigned.fromIssuerSignedItems(
+            mapOf(namespace to disclosed), dummyIssuerAuth()))
+        return IssuerSignedDataMdocVpPolicy().runPolicy(document, mso, dummyVerificationContext()).success
+    }
+
     private fun dummyMsoWithDigests(
         docType: String,
         digestAlgorithm: String,
@@ -189,6 +253,7 @@ class IssuerSignedDataMdocVpPolicyTest {
         expectedNonce = "nonce",
         expectedAudience = null,
         expectedOrigins = null,
+        expectedTransactionData = null,
         responseUri = null,
         responseMode = OpenID4VPResponseMode.DIRECT_POST,
         isSigned = true,

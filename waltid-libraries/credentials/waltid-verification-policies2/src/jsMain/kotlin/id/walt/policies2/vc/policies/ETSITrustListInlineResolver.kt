@@ -18,7 +18,9 @@ actual object ETSITrustListInlineResolver {
         expectedServiceType: String?,
         allowStaleSource: Boolean,
         requireAuthenticated: Boolean,
-        validateSignatures: Boolean
+        validateSignatures: Boolean,
+        trustedSourceSignerCertificates: List<String>,
+        publicKeyJwk: String?
     ): Result<JsonElement> {
         return Result.failure(
             UnsupportedOperationException(

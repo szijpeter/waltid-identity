@@ -107,8 +107,8 @@ internal object DataElementSerializer : KSerializer<DataElement> {
         when (value.type) {
             DEType.number -> when (value.internalValue) {
                 is Int, is Long, is Short, is UInt -> encoder.encodeLong((value.internalValue as Number).toLong())
-                is Float -> encoder.encodeFloat(value.internalValue.toFloat())
-                is Double -> encoder.encodeDouble(value.internalValue.toDouble())
+                is Float -> encoder.encodeFloat(value.internalValue)
+                is Double -> encoder.encodeDouble(value.internalValue)
             }
 
             DEType.boolean -> encoder.encodeBoolean(value.internalValue as Boolean)
@@ -140,7 +140,8 @@ internal object DataElementSerializer : KSerializer<DataElement> {
         when (attribute.mode) {
             DEDateTimeMode.tdate -> {
                 encoder.encodeTag(TDATE.toULong())
-                encoder.encodeString(dateTime.value.toString())
+                // ISO 18013-5 / RFC 8949 tdate: whole-second UTC, no fractional seconds.
+                encoder.encodeString(Instant.fromEpochSeconds(dateTime.value.epochSeconds).toString())
             }
 
             DEDateTimeMode.time_int, DEDateTimeMode.time_float, DEDateTimeMode.time_double -> {
@@ -154,8 +155,6 @@ internal object DataElementSerializer : KSerializer<DataElement> {
                     DEDateTimeMode.time_double -> encoder.encodeDouble(
                         dateTime.value.toEpochMilliseconds().toDouble() / 1000.0
                     )
-
-                    else -> {} // not possible
                 }
             }
         }

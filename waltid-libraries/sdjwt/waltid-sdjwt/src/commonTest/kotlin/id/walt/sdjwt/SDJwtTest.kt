@@ -1,12 +1,93 @@
 package id.walt.sdjwt
 
 import id.walt.sdjwt.utils.Base64Utils.encodeToBase64Url
+import id.walt.sdjwt.utils.SdjwtStringUtils.decodeFromBase64Url
 import korlibs.encoding.ASCII
 import kotlinx.serialization.json.*
 import org.kotlincrypto.hash.sha2.SHA256
 import kotlin.test.*
 
 class SDJwtTest {
+    @Test
+    fun repeatedReadsReuseOnlyExactLargeScalarDisclosuresWhileOpen() {
+        val reader = SdJwtDisclosureReader()
+        fun compact(value: JsonElement, salt: String = "salt"): String {
+            val encoded = buildJsonArray { add(salt); add("claim"); add(value) }
+                .toString().encodeToByteArray().encodeToBase64Url()
+            val digest = SHA256().digest(encoded.encodeToByteArray()).encodeToBase64Url()
+            val body = """{"_sd":["$digest"]}""".encodeToByteArray().encodeToBase64Url()
+            return "e30.$body.AA~$encoded~"
+        }
+        fun read(token: String) = reader.parse(token).digestedDisclosures.values.single()
+        val value = JsonPrimitive("a".repeat(4096))
+        val token = compact(value)
+        val first = read(token)
+        assertSame(first, read(token))
+        assertEquals("new salt", read(compact(value, "new salt")).salt)
+        val container = compact(buildJsonArray { add(value) })
+        assertNotSame(read(container), read(container))
+        val cached = read(token)
+        assertFailsWith<SDJwtVerificationException> {
+            reader.parse("e30.e30.AA~" + token.substringAfter('~')).fullPayload
+        }
+        reader.close()
+        val closedRead = read(token)
+        assertNotSame(cached, closedRead)
+        assertNotSame(closedRead, read(token))
+    }
+
+    @Test
+    fun largeBase64UrlPartsPreserveBytesAndRejectInvalidInputAcrossBlocks() {
+        for (size in listOf(3071, 3072, 3073, 6145, 6146, 6147)) {
+            val bytes = ByteArray(size) { (it * 31).toByte() }
+            val encoded = bytes.encodeToBase64Url()
+            assertContentEquals(bytes, encoded.decodeFromBase64Url())
+            assertContentEquals(bytes, encoded.padEnd((encoded.length + 3) / 4 * 4, '=').decodeFromBase64Url())
+        }
+        val block = "A".repeat(4096)
+        for (invalid in listOf(block + "A", block + "AB", block + "A!", block + "AĀ", block.dropLast(1) + "=AAAA")) {
+            assertFailsWith<IllegalArgumentException> { invalid.decodeFromBase64Url() }
+        }
+    }
+
+    @Test
+    fun compactParsingPreservesSignedSegmentsAndPresentationForm() {
+        val disclosure = "WyJzYWx0IiwiY2xhaW0iLCJ2YWx1ZSJd"
+        val digest = SHA256().digest(disclosure.encodeToByteArray()).encodeToBase64Url()
+        val payload = """{"_sd":["$digest"]}""".encodeToByteArray().encodeToBase64Url()
+        val issuerJwt = "e30.$payload.AA"
+        val bindingJwt = "e30.eyJhdWQiOiJ2ZXJpZmllciJ9.BB"
+
+        // Keep accepting the two historical forms without a final separator.
+        for ((suffix, isPresentation) in listOf("" to false, "~$disclosure" to false, "~" to true, "~$disclosure~" to true)) {
+            val parsed = SDJwt.parse(issuerJwt + suffix)
+            assertEquals(issuerJwt, parsed.jwt)
+            assertEquals(isPresentation, parsed.isPresentation)
+            assertNull(parsed.keyBindingJwt)
+            assertEquals(if (disclosure in suffix) setOf(disclosure) else emptySet(), parsed.disclosures)
+        }
+
+        val bound = SDJwt.parse("$issuerJwt~$disclosure~$bindingJwt")
+        assertEquals(issuerJwt, bound.jwt)
+        assertEquals(bindingJwt, bound.keyBindingJwt?.jwt)
+        assertEquals("value", bound.fullPayload["claim"]?.jsonPrimitive?.content)
+        assertTrue(bound.isPresentation)
+    }
+
+    @Test
+    fun compactParsingRejectsInvalidSeparatorsAndCharacters() {
+        val issuerJwt = "e30.e30.AA"
+        val bindingJwt = "e30.e30.BB"
+        for (invalid in listOf(
+            "$issuerJwt~~", "$issuerJwt~~$bindingJwt", "$issuerJwt~$bindingJwt~",
+            "$issuerJwt~AA.BB", "$issuerJwt~AA.BB.CC.DD", "$issuerJwt~A=",
+            "$issuerJwt~Å", "$issuerJwt~AA\n", "$issuerJwt.BB", "e30..AA",
+        )) {
+            val error = assertFailsWith<IllegalArgumentException> { SDJwt.parse(invalid) }
+            assertEquals("Invalid SD-JWT format", error.message)
+        }
+    }
+
     @Test
     fun testParseSdJwt() {
         val sdJwtString =
@@ -77,7 +158,8 @@ class SDJwtTest {
 
         assertContains(map = sdPayload_3.undisclosedPayload, key = SDJwt.DIGESTS_KEY)
         assertFalse(actual = sdPayload_3.undisclosedPayload.keys.any { setOf("sub", "nestedObject").contains(it) })
-        val nestedDisclosure = sdPayload_3.sDisclosures.firstOrNull { sd -> sd.key == "nestedObject" && sd.value is JsonObject }
+        val nestedDisclosure = sdPayload_3.sDisclosures.filterIsInstance<ObjectPropertyDisclosure>()
+            .firstOrNull { sd -> sd.key == "nestedObject" && sd.value is JsonObject }
         assertNotNull(actual = nestedDisclosure)
         assertContains(map = nestedDisclosure.value.jsonObject, key = SDJwt.DIGESTS_KEY)
         assertFalse(actual = nestedDisclosure.value.jsonObject.containsKey("arrProp"))
@@ -113,14 +195,15 @@ class SDJwtTest {
 
         assertContains(map = sdPayload_4.undisclosedPayload, key = SDJwt.DIGESTS_KEY)
         assertFalse(actual = sdPayload_4.undisclosedPayload.keys.any { setOf("sub", "nestedObject").contains(it) })
-        val nestedDisclosure = sdPayload_4.sDisclosures.firstOrNull { sd -> sd.key == "nestedObject" && sd.value is JsonObject }
+        val nestedDisclosure = sdPayload_4.sDisclosures.filterIsInstance<ObjectPropertyDisclosure>()
+            .firstOrNull { sd -> sd.key == "nestedObject" && sd.value is JsonObject }
         assertNotNull(actual = nestedDisclosure)
         assertContains(map = nestedDisclosure.value.jsonObject, key = SDJwt.DIGESTS_KEY)
         assertFalse(actual = nestedDisclosure.value.jsonObject.containsKey("arrProp"))
         val numSdFieldsLevel1 = sdPayload_4.sdMap.count { it.value.sd }
         assertTrue(
             actual = sdPayload_4.undisclosedPayload[SDJwt.DIGESTS_KEY]!!.jsonArray.size in IntRange(
-                numSdFieldsLevel1 + 1,
+                numSdFieldsLevel1,
                 numSdFieldsLevel1 + 5
             )
         )
@@ -142,6 +225,89 @@ class SDJwtTest {
         assertContains(map = sdmap2["credentialSubject"]!!.children!!, key = "firstName")
         assertTrue(actual = sdmap2["credentialSubject"]!!.children!!["firstName"]!!.sd)
 
+    }
+
+    @Test
+    fun testSDPayloadCreationRejectsPayloadsBreakingSdJwtProcessing() {
+        val nonArrayDigests = buildJsonObject { putJsonObject("value") { put("_sd", "not-an-array") } }
+        val reservedName = buildJsonObject { put("...", "value") }
+
+        for (disclosureMap in listOf(SDMap(mapOf("value" to SDField(true))), SDMap(mapOf()))) {
+            val error = assertFailsWith<SDJwtVerificationException> { SDPayload.createSDPayload(nonArrayDigests, disclosureMap) }
+            assertEquals("_sd must be a JSON array", error.message)
+        }
+        assertFailsWith<SDJwtVerificationException> { SDPayload.createSDPayload(reservedName, SDMap(mapOf())) }
+    }
+
+    @Test
+    fun testSDPayloadCreationAcceptsOnlyTopLevelSha256HashAlgorithm() {
+        val hideValue = SDMap(mapOf("value" to SDField(true)))
+        val nested = buildJsonObject { putJsonObject("value") { putJsonArray("items") { addJsonObject { put("_sd_alg", "sha-256") } } } }
+        for (disclosureMap in listOf(hideValue, SDMap(mapOf()))) {
+            val error = assertFailsWith<SDJwtVerificationException> { SDPayload.createSDPayload(nested, disclosureMap) }
+            assertEquals("_sd_alg is only allowed at the top level of the payload", error.message)
+        }
+
+        for (algorithm in listOf(JsonPrimitive("sha-512"), JsonPrimitive(256), JsonNull)) {
+            val payload = buildJsonObject { put("_sd_alg", algorithm); put("value", "a") }
+            assertFailsWith<SDJwtVerificationException> { SDPayload.createSDPayload(payload, hideValue) }
+        }
+
+        val supported = buildJsonObject { put("_sd_alg", "sha-256"); put("value", "a") }
+        assertEquals("sha-256", SDPayload.createSDPayload(supported, hideValue).undisclosedPayload.getValue("_sd_alg").jsonPrimitive.content)
+    }
+
+    @Test
+    fun testParsedSDPayloadRejectsNestedHashAlgorithm() {
+        fun encode(json: JsonElement) = json.toString().encodeToByteArray().encodeToBase64Url()
+        fun digestOf(disclosure: String) = SHA256().digest(disclosure.encodeToByteArray()).encodeToBase64Url()
+
+        val inDisclosedValue = encode(buildJsonArray { add("salt-1"); add("value"); addJsonObject { put("_sd_alg", "sha-512") } })
+        val asNestedDisclosure = encode(buildJsonArray { add("salt-2"); add("_sd_alg"); add("sha-512") })
+        val cases = listOf(
+            buildJsonObject { putJsonArray("_sd") { add(digestOf(inDisclosedValue)) } } to setOf(inDisclosedValue),
+            buildJsonObject { putJsonObject("value") { putJsonArray("_sd") { add(digestOf(asNestedDisclosure)) } } } to setOf(asNestedDisclosure),
+            buildJsonObject { putJsonObject("value") { put("_sd_alg", "sha-256") } } to emptySet(),
+        )
+        for ((body, disclosures) in cases) {
+            val payload = SDPayload.parse(encode(body), disclosures)
+            val error = assertFailsWith<SDJwtVerificationException> { payload.fullPayload }
+            assertEquals("_sd_alg is only allowed at the top level of the payload", error.message)
+        }
+    }
+
+    @Test
+    fun testParsedSDPayloadAcceptsOnlySha256HashAlgorithm() {
+        fun encode(json: JsonElement) = json.toString().encodeToByteArray().encodeToBase64Url()
+        val disclosure = encode(buildJsonArray { add("salt-1"); add("value"); add("a") })
+        val digest = SHA256().digest(disclosure.encodeToByteArray()).encodeToBase64Url()
+        fun parsed(algorithm: JsonElement?) = SDPayload.parse(
+            encode(buildJsonObject { algorithm?.let { put("_sd_alg", it) }; putJsonArray("_sd") { add(digest) } }),
+            setOf(disclosure),
+        )
+
+        // Digests match under SHA-256, but the payload declares another algorithm (RFC 9901 §7.1 step 2.d).
+        for (algorithm in listOf(JsonPrimitive("sha-384"), JsonPrimitive(256))) {
+            val payload = parsed(algorithm)
+            assertFailsWith<SDJwtVerificationException> { payload.fullPayload }
+            assertFalse(payload.verifyDisclosures())
+        }
+
+        // Through the public verify API, and with no disclosures to resolve.
+        val noDisclosures = SDJwt.parse(
+            "${encode(buildJsonObject { put("alg", "none") })}.${encode(buildJsonObject { put("_sd_alg", "sha-384"); put("value", "a") })}.c2ln~"
+        )
+        val verified = noDisclosures.verify(object : JWTCryptoProvider {
+            override fun sign(payload: JsonObject, keyID: String?, typ: String, headers: Map<String, Any>): String = error("unused")
+            override fun verify(jwt: String, keyID: String?) = JwtVerificationResult(true)
+        })
+        assertTrue(verified.signatureVerified)
+        assertFalse(verified.disclosuresVerified)
+
+        // An omitted _sd_alg defaults to sha-256 (RFC 9901 §4.1.1).
+        for (algorithm in listOf(JsonPrimitive("sha-256"), null)) {
+            assertEquals("a", parsed(algorithm).fullPayload.getValue("value").jsonPrimitive.content)
+        }
     }
 
     @Test

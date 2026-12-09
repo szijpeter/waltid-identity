@@ -6,12 +6,21 @@ plugins {
 group = "id.walt.credentials"
 
 kotlin {
+    compilerOptions {
+        allWarningsAsErrors.set(true)
+    }
+
+
     sourceSets {
         commonMain.dependencies {
+            // Trust vocabulary (id.walt.trust.model) and the evaluator port
+            api(project(":waltid-libraries:credentials:waltid-trust-decision"))
+
             // Serialization
             implementation(identityLibs.kotlinx.serialization.json)
             implementation(identityLibs.kotlinx.datetime)
             implementation(identityLibs.kotlinx.coroutines.core)
+            implementation(identityLibs.optimumcode.jsonschemavalidator)
 
             // HTTP fetching (KMP Ktor client core)
             implementation(identityLibs.bundles.waltid.ktor.client)
@@ -26,6 +35,14 @@ kotlin {
         jvmMain.dependencies {
             // OkHttp engine for JVM (SSRF-safe DNS resolver requires OkHttp)
             implementation(identityLibs.ktor.client.okhttp)
+            // Deployment-level private-network opt-outs (network-fetch-guard.conf)
+            implementation(project(":waltid-libraries:web:waltid-web-data-fetching"))
+        }
+
+        if (enableIosBuild) {
+            iosMain.dependencies {
+                implementation(identityLibs.ktor.client.darwin)
+            }
         }
 
         commonTest.dependencies {
@@ -34,7 +51,9 @@ kotlin {
         }
 
         jvmTest.dependencies {
-            implementation("org.slf4j:slf4j-simple:2.0.17")
+            implementation(identityLibs.slf4j.simple)
+            implementation(identityLibs.bouncycastle.prov)
+            implementation(identityLibs.bouncycastle.pkix)
         }
     }
 }

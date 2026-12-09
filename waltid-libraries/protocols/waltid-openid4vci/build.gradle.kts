@@ -1,5 +1,5 @@
 plugins {
-    id("waltid.multiplatform.library")
+    id("waltid.full.library")
     id("waltid.publish.maven")
     id("waltid.publish.npm")
 }
@@ -14,8 +14,19 @@ kotlin {
             implementation(identityLibs.kotlinx.coroutines.core)
 
             // walt.id
+            implementation(project(":waltid-libraries:credentials:waltid-status-list"))
+            api(project(":waltid-libraries:web:waltid-web-data-fetching"))
+            api(project(":waltid-libraries:credentials:waltid-trust-decision"))
             implementation(project(":waltid-libraries:crypto:waltid-crypto"))
-            implementation(project(":waltid-libraries:protocols:waltid-openid4vc"))
+            implementation(project(":waltid-libraries:crypto:waltid-crypto2"))
+            implementation(project(":waltid-libraries:crypto:waltid-jose"))
+            implementation(project(":waltid-libraries:crypto:waltid-x509"))
+            implementation(project(":waltid-libraries:credentials:waltid-mdoc-credentials"))
+            api(project(":waltid-libraries:credentials:waltid-mdoc-credentials2"))
+            implementation(project(":waltid-libraries:credentials:waltid-credential-key-resolver"))
+            implementation(project(":waltid-libraries:waltid-did"))
+            implementation(project(":waltid-libraries:credentials:waltid-w3c-credentials"))
+            implementation(project(":waltid-libraries:credentials:waltid-digital-credentials"))
             implementation(project(":waltid-libraries:sdjwt:waltid-sdjwt"))
 
             // HTTP
@@ -43,16 +54,18 @@ kotlin {
         commonTest.dependencies {
             implementation(kotlin("test"))
             implementation(identityLibs.kotlinx.coroutines.test)
+            implementation(identityLibs.ktor.client.mock)
         }
         jvmMain.dependencies {
-            implementation(identityLibs.ktor.client.okhttp)
+            implementation(identityLibs.nimbus.jose.jwt)
+            implementation(identityLibs.ktor.client.java)
         }
         jvmTest.dependencies {
             implementation(kotlin("test-junit5"))
             implementation(identityLibs.junit.jupiter.api)
         }
         jsMain.dependencies {
-            implementation(npm("jose", "5.10.0"))
+            implementation(npm("jose", identityLibs.versions.jose.npm.get()))
             implementation(identityLibs.ktor.client.js)
         }
         jsTest.dependencies {

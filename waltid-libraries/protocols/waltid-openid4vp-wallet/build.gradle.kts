@@ -25,7 +25,7 @@ kotlin {
             implementation(identityLibs.kotlinx.serialization.json)
 
             implementation(identityLibs.optimumcode.jsonschemavalidator)
-            implementation("com.eygraber:jsonpathkt-kotlinx:3.0.2")
+            implementation(identityLibs.jsonpathkt)
 
             // CBOR
             implementation(identityLibs.kotlinx.serialization.cbor)
@@ -34,15 +34,25 @@ kotlin {
              * walt.id:
              */
             implementation(project(":waltid-libraries:protocols:waltid-openid4vp"))
-            implementation(project(":waltid-libraries:protocols:waltid-openid4vp-clientidprefix"))
+            api(project(":waltid-libraries:protocols:waltid-openid4vp-clientidprefix"))
+            // HttpStatusError is a supertype of the public SignedAuthorizationRequestValidationException.
+            api(project(":waltid-libraries:waltid-library-commons"))
             implementation(project(":waltid-libraries:credentials:waltid-dcql"))
             implementation(project(":waltid-libraries:credentials:waltid-verification-policies2"))
             implementation(project(":waltid-libraries:credentials:waltid-digital-credentials"))
+            implementation(project(":waltid-libraries:sdjwt:waltid-sdjwt"))
             implementation(project(":waltid-libraries:web:waltid-ktor-notifications-core"))
             implementation(project(":waltid-libraries:credentials:waltid-holder-policies"))
+            implementation(project(":waltid-libraries:crypto:waltid-crypto"))
+            implementation(project(":waltid-libraries:crypto:waltid-crypto2"))
+            implementation(project(":waltid-libraries:crypto:waltid-jose"))
         }
         commonTest.dependencies {
             implementation(identityLibs.bundles.waltid.ktortesting)
+            implementation(project(":waltid-libraries:crypto:waltid-crypto2-migration-v1"))
+        }
+        jvmTest.dependencies {
+            implementation(identityLibs.nimbus.jose.jwt)
         }
     }
 }

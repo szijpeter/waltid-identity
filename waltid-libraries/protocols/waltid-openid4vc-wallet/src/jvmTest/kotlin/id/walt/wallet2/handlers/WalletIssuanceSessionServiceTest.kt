@@ -1,0 +1,3411 @@
+@file:OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+
+package id.walt.wallet2.handlers
+
+import id.walt.certificate.x509.X509CertificateUtil
+import id.walt.cose.Cose
+import id.walt.cose.CoseCertificate
+import id.walt.cose.coseCompliantCbor
+import id.walt.cose.toCoseKey
+import id.walt.crypto.keys.Key
+import id.walt.crypto.keys.KeyType
+import id.walt.crypto.keys.jwk.JWKKey
+import id.walt.crypto.utils.Base64Utils.decodeFromBase64Url
+import id.walt.crypto.utils.Base64Utils.encodeToBase64Url
+import id.walt.crypto2.CryptoRuntime
+import id.walt.crypto2.algorithms.DigestAlgorithm
+import id.walt.crypto2.algorithms.EcdsaSignatureEncoding
+import id.walt.crypto2.algorithms.SignatureAlgorithm
+import id.walt.crypto2.keys.EcCurve
+import id.walt.crypto2.keys.EncodedKey
+import id.walt.crypto2.keys.Key as Crypto2Key
+import id.walt.did.dids.Crypto2DidService
+import id.walt.did.dids.DidService
+import id.walt.crypto2.keys.KeyUseAuthorizationException
+import id.walt.crypto2.keys.KeyUseAuthorizationFailure
+import id.walt.crypto2.keys.Signer
+import id.walt.crypto2.keys.KeyId
+import id.walt.crypto2.keys.KeySpec
+import id.walt.crypto2.keys.KeyUsage
+import id.walt.crypto2.providers.GenerateSoftwareKeyRequest
+import id.walt.crypto2.providers.cryptography.defaultSoftwareKeyProviders
+import id.walt.credentials.examples.SdJwtExamples
+import id.walt.credentials.formats.MdocsCredential
+import id.walt.mdoc.issuance.MdocIssuer
+import id.walt.mdoc.objects.document.Document
+import id.walt.openid4vci.CredentialFormat
+import id.walt.openid4vci.clientauth.attestation.ClientAttestationHeaders.CLIENT_ATTESTATION_CHALLENGE
+import id.walt.openid4vci.metadata.issuer.CredentialConfiguration
+import id.walt.openid4vci.proofs.ProofType
+import id.walt.wallet2.data.HolderKeyBindingOrigin
+import id.walt.wallet2.data.StoredCredential
+import id.walt.wallet2.data.Wallet
+import id.walt.wallet2.data.WalletKeyStoreEntry
+import id.walt.wallet2.data.resolveKeyMaterial
+import id.walt.wallet2.data.WalletCredentialStore
+import id.walt.wallet2.data.WalletDidEntry
+import id.walt.wallet2.data.WalletSessionEvent
+import id.walt.wallet2.stores.inmemory.InMemoryCredentialStore
+import id.walt.wallet2.stores.inmemory.InMemoryDidStore
+import id.walt.wallet2.stores.inmemory.InMemoryKeyStore
+import id.waltid.openid4vci.wallet.attestation.ClientAttestationAssembler
+import id.waltid.openid4vci.wallet.attestation.ClientAttestationHeaders
+import id.waltid.openid4vci.wallet.attestation.WalletAttestationProvider
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.MockRequestHandleScope
+import io.ktor.client.engine.mock.respond
+import io.ktor.client.engine.mock.respondError
+import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.client.request.HttpRequestData
+import io.ktor.client.request.HttpResponseData
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.Url
+import io.ktor.http.content.OutgoingContent
+import io.ktor.http.headersOf
+import io.ktor.serialization.kotlinx.json.json
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.encodeToByteArray
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import java.io.IOException
+import kotlin.test.Test
+import kotlin.test.assertContains
+import kotlin.test.assertNull
+import kotlin.test.assertNotEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
+
+class WalletIssuanceSessionServiceTest {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    @Test
+    fun malformedManualAttestationIsRejectedBeforeDiscoveryOrSessionPersistence() = runTest {
+        val records = RecordingSessionStore()
+        val provider = StaticAttestationProvider()
+        val service = service(ClientAttestationAssembler(provider), records) {
+            error("Malformed manual attestation must be rejected before HTTP requests")
+        }
+        for (batch in listOf(false, true)) {
+            val request = preAuthorizedRequest().copy(tokenRequestHeaders = mapOf(
+                ClientAttestationHeaders.HEADER_ATTESTATION to "manual-wia",
+            ))
+            assertFailsWith<IllegalArgumentException> {
+                if (batch) service.startBatch(request) else service.start(request)
+            }
+        }
+        assertEquals(0, provider.calls)
+        assertTrue(records.records.isEmpty())
+    }
+
+    @Test
+    fun manualTokenRejectionPreservesFailedSessionOutcomeWithoutProviderFallback() = runTest {
+        val records = RecordingSessionStore()
+        val provider = StaticAttestationProvider()
+        var tokenCalls = 0
+        val service = service(ClientAttestationAssembler(provider), records) { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(attestedAuthorizationServerMetadata())
+                TOKEN_ENDPOINT -> {
+                    tokenCalls++
+                    assertEquals("manual-wia", request.headers[ClientAttestationHeaders.HEADER_ATTESTATION])
+                    assertEquals("manual-pop", request.headers[ClientAttestationHeaders.HEADER_ATTESTATION_POP])
+                    jsonResponse("""{"error":"invalid_client"}""", HttpStatusCode.Unauthorized)
+                }
+                else -> error("Unexpected request ${request.url}")
+            }
+        }
+        val request = preAuthorizedRequest().copy(tokenRequestHeaders = manualAttestationHeaders())
+        val outcome = service.continuePreAuthorized(service.start(request).id)
+        assertEquals(WalletIssuanceErrorCode.ISSUER_RESPONSE, assertIs<WalletIssuanceOutcome.Failed>(outcome).error.code)
+        assertEquals(1, tokenCalls)
+        assertEquals(0, provider.calls)
+        assertTrue(records.records.isEmpty())
+    }
+
+    @Test
+    fun manualTokenHeadersDoNotReplaceParAuthentication() = runTest {
+        val provider = StaticAttestationProvider()
+        var parCalls = 0
+        var tokenCalls = 0
+        val service = service(ClientAttestationAssembler(provider)) { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(attestedAuthorizationServerMetadata())
+                CHALLENGE_ENDPOINT -> jsonResponse("""{"attestation_challenge":"par-challenge"}""")
+                PAR_ENDPOINT -> {
+                    parCalls++
+                    assertNotEquals("manual-wia", request.headers[ClientAttestationHeaders.HEADER_ATTESTATION])
+                    assertNotEquals("manual-pop", request.headers[ClientAttestationHeaders.HEADER_ATTESTATION_POP])
+                    assertEquals("par-challenge", jwtPart(
+                        requireNotNull(request.headers[ClientAttestationHeaders.HEADER_ATTESTATION_POP]), 1,
+                    )["challenge"]?.jsonPrimitive?.content)
+                    jsonResponse("""{"request_uri":"urn:example:request","expires_in":60}""", HttpStatusCode.Created)
+                }
+                TOKEN_ENDPOINT -> {
+                    tokenCalls++
+                    assertEquals(listOf("manual-wia"), request.headers.getAll(ClientAttestationHeaders.HEADER_ATTESTATION))
+                    assertEquals(listOf("manual-pop"), request.headers.getAll(ClientAttestationHeaders.HEADER_ATTESTATION_POP))
+                    jsonResponse("""{"error":"invalid_client"}""", HttpStatusCode.Unauthorized)
+                }
+                else -> error("Unexpected request ${request.url}")
+            }
+        }
+        val session = service.start(authRequest().copy(tokenRequestHeaders = manualAttestationHeaders()))
+        val authorization = service.beginAuthorization(session.id)
+        val outcome = service.continueAuthorization(
+            WalletIssuanceAuthorizationCallback(session.id, callback(authorization, "code")),
+        )
+        assertEquals(WalletIssuanceErrorCode.ISSUER_RESPONSE, assertIs<WalletIssuanceOutcome.Failed>(outcome).error.code)
+        assertEquals(1, parCalls)
+        assertEquals(1, tokenCalls)
+        assertEquals(1, provider.calls, "Only PAR may obtain automatic WIA")
+    }
+
+    @Test
+    fun manualTokenHeadersCannotAuthenticateParWithoutItsOwnProvider() = runTest {
+        var parCalls = 0
+        val service = service { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(attestedAuthorizationServerMetadata())
+                PAR_ENDPOINT -> {
+                    parCalls++
+                    assertNull(request.headers[ClientAttestationHeaders.HEADER_ATTESTATION])
+                    assertNull(request.headers[ClientAttestationHeaders.HEADER_ATTESTATION_POP])
+                    jsonResponse("""{"error":"invalid_client"}""", HttpStatusCode.Unauthorized)
+                }
+                else -> error("Unexpected request ${request.url}")
+            }
+        }
+        val session = service.start(authRequest().copy(tokenRequestHeaders = manualAttestationHeaders()))
+        assertFailsWith<Exception> { service.beginAuthorization(session.id) }
+        assertEquals(1, parCalls)
+    }
+
+    private fun manualAttestationHeaders() = mapOf(
+        ClientAttestationHeaders.HEADER_ATTESTATION to "manual-wia",
+        ClientAttestationHeaders.HEADER_ATTESTATION_POP to "manual-pop",
+    )
+
+    @Test
+    fun unrecognizedOfferParametersCannotOverrideMetadataDiscovery() = runTest {
+        val requestedUrls = mutableListOf<String>()
+        val service = service { request ->
+            requestedUrls += request.url.toString()
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(authorizationServerMetadata())
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val offerJson = preAuthorizedRequest().offerJson!!.toMutableMap().apply {
+            put(
+                "credential_issuer_metadata",
+                Json.parseToJsonElement(
+                    """
+                    {
+                      "credential_issuer": "$ISSUER",
+                      "credential_endpoint": "https://attacker.example/credential",
+                      "authorization_servers": ["https://attacker.example"],
+                      "credential_configurations_supported": {
+                        "attacker-credential": {"format": "jwt_vc_json"}
+                      }
+                    }
+                    """.trimIndent(),
+                ),
+            )
+            put(
+                "authorization_server_metadata",
+                Json.parseToJsonElement(
+                    """
+                    {
+                      "issuer": "https://attacker.example",
+                      "authorization_endpoint": "https://attacker.example/authorize",
+                      "token_endpoint": "https://attacker.example/token",
+                      "authorization_details_types_supported":["openid_credential"],"response_types_supported": ["code"]
+                    }
+                    """.trimIndent(),
+                ),
+            )
+        }.let(::JsonObject)
+
+        val session = service.start(preAuthorizedRequest().copy(offerJson = offerJson))
+
+        assertEquals("test-credential", session.offer.credentials.single().configurationId)
+        assertEquals(listOf(ISSUER_METADATA, AS_METADATA), requestedUrls)
+    }
+
+    @Test
+    fun clientAttestationChallengesAreFetchedReusedAndAdvancedFromResponses() = runTest {
+        val challengeRequests = mutableListOf<String>()
+        var parPopChallenge: String? = null
+        var tokenPopChallenge: String? = null
+        val sessionStore = RecordingSessionStore()
+        val service = service(
+            handler = { request ->
+                when (request.url.toString()) {
+                    ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                    AS_METADATA -> jsonResponse(attestedAuthorizationServerMetadata())
+                    CHALLENGE_ENDPOINT -> {
+                        assertEquals("POST", request.method.value)
+                        assertEquals(ContentType.Application.Json.toString(), request.headers[HttpHeaders.Accept])
+                        challengeRequests += request.url.toString()
+                        jsonResponse("""{"attestation_challenge":"challenge-1"}""")
+                    }
+                    PAR_ENDPOINT -> {
+                        parPopChallenge = jwtPart(
+                            requireNotNull(request.headers[ClientAttestationHeaders.HEADER_ATTESTATION_POP]),
+                            1,
+                        )["challenge"]?.jsonPrimitive?.content
+                        respond(
+                            content = """{"request_uri":"urn:example:request","expires_in":60}""",
+                        status = HttpStatusCode.Created,
+                        headers = headersOf(
+                            HttpHeaders.ContentType to listOf(ContentType.Application.Json.toString()),
+                            CLIENT_ATTESTATION_CHALLENGE to listOf("challenge-2"),
+                            ),
+                        )
+                    }
+                    TOKEN_ENDPOINT -> {
+                        tokenPopChallenge = jwtPart(
+                            requireNotNull(request.headers[ClientAttestationHeaders.HEADER_ATTESTATION_POP]),
+                            1,
+                        )["challenge"]?.jsonPrimitive?.content
+                        respond(
+                            content = """{"access_token":"access","token_type":"Bearer"}""",
+                        status = HttpStatusCode.OK,
+                        headers = headersOf(
+                            HttpHeaders.ContentType to listOf(ContentType.Application.Json.toString()),
+                            CLIENT_ATTESTATION_CHALLENGE to listOf("challenge-3"),
+                            ),
+                        )
+                    }
+                    CREDENTIAL_ENDPOINT -> jsonResponse(
+                        """{"transaction_id":"transaction-1","interval":5}""",
+                        HttpStatusCode.Accepted,
+                    )
+                    else -> respondError(HttpStatusCode.NotFound)
+                }
+            },
+            attestationAssembler = ClientAttestationAssembler(StaticAttestationProvider()),
+            sessionStore = sessionStore,
+        )
+
+        val session = service.start(authRequest())
+        val authorization = service.beginAuthorization(session.id)
+
+        assertEquals(listOf(CHALLENGE_ENDPOINT), challengeRequests)
+        assertEquals("challenge-1", parPopChallenge)
+        assertTrue(sessionStore.records.values.single { it.kind == WalletIssuanceSessionRecordKind.ACTIVE_SESSION }.payload.contains("challenge-2"))
+
+        val outcome = service.continueAuthorization(
+            WalletIssuanceAuthorizationCallback(session.id, callback(authorization, "auth-code")),
+        )
+
+        assertIs<WalletIssuanceOutcome.Deferred>(outcome)
+        assertEquals("challenge-2", tokenPopChallenge)
+    }
+
+
+    @Test
+    fun challengeEndpointDpopNonceIsUsedByTheFirstTokenProof() = runTest {
+        var tokenCalls = 0
+        val service = service(attestationAssembler = ClientAttestationAssembler(StaticAttestationProvider())) { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(JsonObject(Json.parseToJsonElement(attestedAuthorizationServerMetadata()).jsonObject +
+                    ("dpop_signing_alg_values_supported" to Json.parseToJsonElement("[\"ES256\"]"))).toString())
+                CHALLENGE_ENDPOINT -> respond("""{"attestation_challenge":"attestation-only"}""", HttpStatusCode.OK,
+                    headersOf(HttpHeaders.ContentType to listOf("application/json"), "DPoP-Nonce" to listOf("dpop-only")))
+                TOKEN_ENDPOINT -> {
+                    tokenCalls++
+                    assertEquals("dpop-only", jwtPart(requireNotNull(request.headers["DPoP"]), 1)["nonce"]?.jsonPrimitive?.content)
+                    assertEquals("attestation-only", jwtPart(requireNotNull(request.headers[ClientAttestationHeaders.HEADER_ATTESTATION_POP]), 1)["challenge"]?.jsonPrimitive?.content)
+                    jsonResponse("""{"access_token":"access","token_type":"DPoP"}""")
+                }
+                CREDENTIAL_ENDPOINT -> jsonResponse("""{"transaction_id":"transaction-1","interval":5}""", HttpStatusCode.Accepted)
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        assertIs<WalletIssuanceOutcome.Deferred>(service.continuePreAuthorized(service.start(preAuthorizedRequest()).id))
+        assertEquals(1, tokenCalls)
+    }
+
+    @Test
+    fun parRecoveryAndFreshnessSurviveReopeningBeforeTokenExchange() = runTest {
+        val records = RecordingSessionStore()
+        val wallet = Wallet("restored-challenge", staticKey = JWKKey.generate(KeyType.secp256r1))
+        val parBodies = mutableListOf<String>()
+        val pops = mutableListOf<JsonObject>()
+        var tokens = 0
+        val http = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(attestedAuthorizationServerMetadata().replace(
+                    "\"challenge_endpoint\":\"$CHALLENGE_ENDPOINT\",", ""))
+                PAR_ENDPOINT -> {
+                    parBodies += request.bodyText()
+                    pops += jwtPart(requireNotNull(request.headers[ClientAttestationHeaders.HEADER_ATTESTATION_POP]), 1)
+                    if (parBodies.size == 1) respond("""{"error":"use_attestation_challenge"}""",
+                        HttpStatusCode.BadRequest, headersOf(
+                            HttpHeaders.ContentType to listOf("application/json"),
+                            CLIENT_ATTESTATION_CHALLENGE to listOf("retry-challenge")))
+                    else respond("""{"request_uri":"urn:example:request","expires_in":60}""",
+                        HttpStatusCode.Created, headersOf(
+                            HttpHeaders.ContentType to listOf("application/json"),
+                            CLIENT_ATTESTATION_CHALLENGE to listOf("persisted-challenge"),
+                            "DPoP-Nonce" to listOf("independent-nonce")))
+                }
+                TOKEN_ENDPOINT -> {
+                    tokens++
+                    val claims = jwtPart(requireNotNull(request.headers[ClientAttestationHeaders.HEADER_ATTESTATION_POP]), 1)
+                    assertEquals("persisted-challenge", claims["challenge"]?.jsonPrimitive?.content)
+                    jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                }
+                CREDENTIAL_ENDPOINT -> jsonResponse("""{"transaction_id":"transaction-1","interval":5}""", HttpStatusCode.Accepted)
+                else -> error("Unexpected request: ${request.url}")
+            }
+        }
+        fun reopen() = WalletIssuanceSessionService(wallet, sessionStore = records, httpClient = http,
+            attestationAssembler = ClientAttestationAssembler(StaticAttestationProvider()))
+        val initial = reopen()
+        val session = initial.start(authRequest())
+        val authorization = initial.beginAuthorization(session.id)
+        assertEquals(2, parBodies.size)
+        assertEquals(1, parBodies.distinct().size)
+        assertNull(pops[0]["challenge"])
+        assertEquals("retry-challenge", pops[1]["challenge"]?.jsonPrimitive?.content)
+        assertNotEquals(pops[0]["jti"], pops[1]["jti"])
+        val persisted = records.records.values.single { it.kind == WalletIssuanceSessionRecordKind.ACTIVE_SESSION }.payload
+        assertTrue(persisted.contains("persisted-challenge"))
+        assertTrue(persisted.contains("independent-nonce"))
+        val resumed = reopen().continueAuthorization(WalletIssuanceAuthorizationCallback(session.id, callback(authorization, "code")))
+        assertIs<WalletIssuanceOutcome.Deferred>(resumed)
+        assertEquals(1, tokens)
+        http.close()
+    }
+
+    @Test
+    fun tokenAttestationChallengeErrorRetriesWithFreshPop() = runTest {
+        var tokenCalls = 0
+        val tokenPopChallenges = mutableListOf<String?>()
+        val provider = StaticAttestationProvider()
+        val events = mutableListOf<WalletSessionEvent>()
+        val service = service(
+            handler = { request ->
+                when (request.url.toString()) {
+                    ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                    AS_METADATA -> jsonResponse(attestedAuthorizationServerMetadata())
+                    CHALLENGE_ENDPOINT -> jsonResponse("""{"attestation_challenge":"challenge-1"}""")
+                    TOKEN_ENDPOINT -> {
+                        tokenCalls += 1
+                        tokenPopChallenges += jwtPart(
+                            requireNotNull(request.headers[ClientAttestationHeaders.HEADER_ATTESTATION_POP]),
+                            1,
+                        )["challenge"]?.jsonPrimitive?.content
+                        if (tokenCalls == 1) {
+                            respond(
+                                content = """{"error":"use_attestation_challenge"}""",
+                                status = HttpStatusCode.BadRequest,
+                                headers = headersOf(
+                                    HttpHeaders.ContentType to listOf(ContentType.Application.Json.toString()),
+                                    CLIENT_ATTESTATION_CHALLENGE to listOf("challenge-2"),
+                                ),
+                            )
+                        } else {
+                            jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                        }
+                    }
+                    CREDENTIAL_ENDPOINT -> jsonResponse(
+                        """{"transaction_id":"transaction-1","interval":5}""",
+                        HttpStatusCode.Accepted,
+                    )
+                    else -> respondError(HttpStatusCode.NotFound)
+                }
+            },
+            attestationAssembler = ClientAttestationAssembler(provider),
+            onEvent = { events += it },
+        )
+
+        val outcome = service.continuePreAuthorized(service.start(preAuthorizedRequest()).id)
+
+        assertIs<WalletIssuanceOutcome.Deferred>(outcome)
+        assertEquals(listOf<String?>("challenge-1", "challenge-2"), tokenPopChallenges)
+        assertEquals(1, provider.calls)
+        assertEquals(1, events.count { it == WalletSessionEvent.issuance_attestation_obtained })
+    }
+
+    @Test
+    fun tokenRedirectReusesAttestationAndRegeneratesOnlyPop() = runTest {
+        val provider = StaticAttestationProvider()
+        val attestationJwts = mutableListOf<String>()
+        val popJwts = mutableListOf<String>()
+        val events = mutableListOf<WalletSessionEvent>()
+        val service = service(
+            handler = { request ->
+                when (request.url.toString()) {
+                    ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                    AS_METADATA -> jsonResponse(attestedAuthorizationServerMetadata())
+                    CHALLENGE_ENDPOINT -> jsonResponse("""{"attestation_challenge":"challenge-1"}""")
+                    TOKEN_ENDPOINT, REDIRECTED_TOKEN_ENDPOINT -> {
+                        attestationJwts += requireNotNull(
+                            request.headers[ClientAttestationHeaders.HEADER_ATTESTATION]
+                        )
+                        popJwts += requireNotNull(
+                            request.headers[ClientAttestationHeaders.HEADER_ATTESTATION_POP]
+                        )
+                        if (request.url.toString() == TOKEN_ENDPOINT) {
+                            respond(
+                                content = "",
+                                status = HttpStatusCode.TemporaryRedirect,
+                                headers = headersOf(HttpHeaders.Location, REDIRECTED_TOKEN_ENDPOINT),
+                            )
+                        } else {
+                            jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                        }
+                    }
+                    CREDENTIAL_ENDPOINT -> jsonResponse(
+                        """{"transaction_id":"transaction-1","interval":5}""",
+                        HttpStatusCode.Accepted,
+                    )
+                    else -> respondError(HttpStatusCode.NotFound)
+                }
+            },
+            attestationAssembler = ClientAttestationAssembler(provider),
+            onEvent = { events += it },
+        )
+
+        val outcome = service.continuePreAuthorized(service.start(preAuthorizedRequest()).id)
+
+        assertIs<WalletIssuanceOutcome.Deferred>(outcome)
+        assertEquals(2, attestationJwts.size)
+        assertEquals(1, attestationJwts.distinct().size)
+        assertEquals(2, popJwts.distinct().size)
+        assertEquals(1, provider.calls)
+        assertEquals(1, events.count { it == WalletSessionEvent.issuance_attestation_obtained })
+    }
+
+    @Test
+    fun rejectsUnsupportedAdvertisedClientAttestationAlgorithmsBeforeSendingPar() = runTest {
+        var parCalls = 0
+        val service = service(
+            handler = { request ->
+                when (request.url.toString()) {
+                    ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                    AS_METADATA -> jsonResponse(
+                        attestedAuthorizationServerMetadata().replace(
+                            "\"client_attestation_pop_signing_alg_values_supported\":[\"ES256\"]",
+                            "\"client_attestation_pop_signing_alg_values_supported\":[\"RS256\"]",
+                        )
+                    )
+                    PAR_ENDPOINT -> {
+                        parCalls++
+                        respondError(HttpStatusCode.InternalServerError)
+                    }
+                    else -> respondError(HttpStatusCode.NotFound)
+                }
+            },
+            attestationAssembler = ClientAttestationAssembler(StaticAttestationProvider()),
+        )
+
+        val session = service.start(authRequest())
+        assertFailsWith<IllegalArgumentException> { service.beginAuthorization(session.id) }
+        assertEquals(0, parCalls)
+    }
+
+    @Test
+    fun doesNotValidateAttestationAlgorithmsWhenClientAttestationIsNotConfigured() = runTest {
+        var parCalls = 0
+        val service = service(
+            handler = { request ->
+                when (request.url.toString()) {
+                    ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                    AS_METADATA -> jsonResponse(
+                        attestedAuthorizationServerMetadata().replace(
+                            "\"client_attestation_pop_signing_alg_values_supported\":[\"ES256\"]",
+                            "\"client_attestation_pop_signing_alg_values_supported\":[\"RS256\"]",
+                        )
+                    )
+                    PAR_ENDPOINT -> {
+                        parCalls += 1
+                        assertEquals(null, request.headers[ClientAttestationHeaders.HEADER_ATTESTATION])
+                        assertEquals(null, request.headers[ClientAttestationHeaders.HEADER_ATTESTATION_POP])
+                        jsonResponse(
+                            """{"request_uri":"urn:example:request","expires_in":60}""",
+                            HttpStatusCode.Created,
+                        )
+                    }
+                    else -> respondError(HttpStatusCode.NotFound)
+                }
+            },
+        )
+
+        service.beginAuthorization(service.start(authRequest()).id)
+
+        assertEquals(1, parCalls)
+    }
+
+    @Test
+    fun rejectsWalletAttestationWhenItsActualAlgorithmIsNotAdvertised() = runTest {
+        var parCalls = 0
+        val service = service(
+            handler = { request ->
+                when (request.url.toString()) {
+                    ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                    AS_METADATA -> jsonResponse(attestedAuthorizationServerMetadata())
+                    CHALLENGE_ENDPOINT -> jsonResponse("""{"attestation_challenge":"challenge-1"}""")
+                    PAR_ENDPOINT -> {
+                        parCalls += 1
+                        respondError(HttpStatusCode.InternalServerError)
+                    }
+                    else -> respondError(HttpStatusCode.NotFound)
+                }
+            },
+            attestationAssembler = ClientAttestationAssembler(
+                StaticAttestationProvider("eyJhbGciOiJSUzI1NiJ9.e30.c2ln"),
+            ),
+        )
+
+        val session = service.start(authRequest())
+        assertFailsWith<IllegalArgumentException> { service.beginAuthorization(session.id) }
+        assertEquals(0, parCalls)
+    }
+
+    @Test
+    fun acceptsWalletAttestationWhenItsActualAlgorithmIsAdvertised() = runTest {
+        var parCalls = 0
+        val service = service(
+            handler = { request ->
+                when (request.url.toString()) {
+                    ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                    AS_METADATA -> jsonResponse(
+                        attestedAuthorizationServerMetadata().replace(
+                            "\"client_attestation_signing_alg_values_supported\":[\"ES256\"]",
+                            "\"client_attestation_signing_alg_values_supported\":[\"RS256\"]",
+                        )
+                    )
+                    CHALLENGE_ENDPOINT -> jsonResponse("""{"attestation_challenge":"challenge-1"}""")
+                    PAR_ENDPOINT -> {
+                        parCalls += 1
+                        jsonResponse(
+                            """{"request_uri":"urn:example:request","expires_in":60}""",
+                            HttpStatusCode.Created,
+                        )
+                    }
+                    else -> respondError(HttpStatusCode.NotFound)
+                }
+            },
+            attestationAssembler = ClientAttestationAssembler(
+                StaticAttestationProvider("eyJhbGciOiJSUzI1NiJ9.e30.c2ln"),
+            ),
+        )
+
+        service.beginAuthorization(service.start(authRequest()).id)
+
+        assertEquals(1, parCalls)
+    }
+
+    @Test
+    fun doesNotFetchAttestationChallengeWhenClientAttestationIsNotConfigured() = runTest {
+        var challengeCalls = 0
+        val service = service(handler = { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(attestedAuthorizationServerMetadata())
+                CHALLENGE_ENDPOINT -> {
+                    challengeCalls++
+                    jsonResponse("""{"attestation_challenge":"must-not-be-requested"}""")
+                }
+                TOKEN_ENDPOINT -> jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                CREDENTIAL_ENDPOINT -> jsonResponse(
+                    """{"transaction_id":"transaction-1","interval":5}""",
+                    HttpStatusCode.Accepted,
+                )
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        })
+
+        val outcome = service.continuePreAuthorized(service.start(preAuthorizedRequest()).id)
+
+        assertIs<WalletIssuanceOutcome.Deferred>(outcome)
+        assertEquals(0, challengeCalls)
+    }
+
+    @Test
+    fun authorizationCallbackIsBoundToSessionStateAndRedirect() = runTest {
+        var tokenCalls = 0
+        val service = service { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(authorizationServerMetadata())
+                TOKEN_ENDPOINT -> {
+                    tokenCalls += 1
+                    jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                }
+                CREDENTIAL_ENDPOINT -> jsonResponse(
+                    """{"transaction_id":"transaction-1","interval":5}""",
+                    HttpStatusCode.Accepted,
+                )
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+
+        val first = service.start(authRequest())
+        val second = service.start(authRequest())
+        val firstAuthorization = service.beginAuthorization(first.id)
+        service.beginAuthorization(second.id)
+        val crossBound = service.continueAuthorization(
+            WalletIssuanceAuthorizationCallback(
+                sessionId = second.id,
+                callbackUri = callback(firstAuthorization, code = "cross-bound"),
+            )
+        )
+        assertEquals(WalletIssuanceErrorCode.INVALID_CALLBACK, assertIs<WalletIssuanceOutcome.Failed>(crossBound).error.code)
+        assertEquals(0, tokenCalls)
+
+        val wrongRedirect = service.start(authRequest())
+        val wrongRedirectAuthorization = service.beginAuthorization(wrongRedirect.id)
+        val wrongRedirectResult = service.continueAuthorization(
+            WalletIssuanceAuthorizationCallback(
+                sessionId = wrongRedirect.id,
+                callbackUri = "other.wallet:/callback?code=code&state=${wrongRedirectAuthorization.state}",
+            )
+        )
+        assertEquals(
+            WalletIssuanceErrorCode.INVALID_CALLBACK,
+            assertIs<WalletIssuanceOutcome.Failed>(wrongRedirectResult).error.code,
+        )
+        assertEquals(0, tokenCalls)
+
+        val accepted = service.start(authRequest())
+        val acceptedAuthorization = service.beginAuthorization(accepted.id)
+        val result = service.continueAuthorization(
+            WalletIssuanceAuthorizationCallback(accepted.id, callback(acceptedAuthorization, "accepted-code"))
+        )
+        val deferred = assertIs<WalletIssuanceOutcome.Deferred>(result)
+        assertEquals("test-credential", deferred.credentials.single().credentialConfigurationId)
+        assertEquals(1, tokenCalls)
+
+        val replay = service.continueAuthorization(
+            WalletIssuanceAuthorizationCallback(accepted.id, callback(acceptedAuthorization, "replayed-code"))
+        )
+        assertEquals(WalletIssuanceErrorCode.INVALID_SESSION, assertIs<WalletIssuanceOutcome.Failed>(replay).error.code)
+        assertEquals(1, tokenCalls)
+    }
+
+    @Test
+    fun authorizationDenialAndExplicitCancellationReturnTypedCancellation() = runTest {
+        val service = service { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(authorizationServerMetadata())
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+
+        val denied = service.start(authRequest())
+        val deniedAuthorization = service.beginAuthorization(denied.id)
+        assertIs<WalletIssuanceOutcome.Cancelled>(
+            service.continueAuthorization(
+                WalletIssuanceAuthorizationCallback(
+                    denied.id,
+                    "wallet.example:/callback?error=access_denied&state=${deniedAuthorization.state}",
+                )
+            )
+        )
+        val cancelled = service.start(authRequest())
+        assertIs<WalletIssuanceOutcome.Cancelled>(service.cancel(cancelled.id))
+        assertEquals(
+            WalletIssuanceErrorCode.INVALID_SESSION,
+            assertIs<WalletIssuanceOutcome.Failed>(service.cancel(cancelled.id)).error.code,
+        )
+    }
+
+    @Test
+    fun authorizationCallbackHonorsAuthorizationServerIssuerMetadata() = runTest {
+        val service = service { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(responseIssuer = true))
+                TOKEN_ENDPOINT -> jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                CREDENTIAL_ENDPOINT -> jsonResponse(
+                    """{"transaction_id":"transaction-1","interval":5}""",
+                    HttpStatusCode.Accepted,
+                )
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+
+        val missing = service.start(authRequest())
+        val missingAuthorization = service.beginAuthorization(missing.id)
+        assertEquals(
+            WalletIssuanceErrorCode.INVALID_CALLBACK,
+            assertIs<WalletIssuanceOutcome.Failed>(
+                service.continueAuthorization(
+                    WalletIssuanceAuthorizationCallback(missing.id, callback(missingAuthorization, "missing-iss"))
+                )
+            ).error.code,
+        )
+
+        val mismatched = service.start(authRequest())
+        val mismatchedAuthorization = service.beginAuthorization(mismatched.id)
+        assertEquals(
+            WalletIssuanceErrorCode.INVALID_CALLBACK,
+            assertIs<WalletIssuanceOutcome.Failed>(
+                service.continueAuthorization(
+                    WalletIssuanceAuthorizationCallback(
+                        mismatched.id,
+                        "${callback(mismatchedAuthorization, "wrong-iss")}&iss=https%3A%2F%2Fother.example",
+                    )
+                )
+            ).error.code,
+        )
+
+        val accepted = service.start(authRequest())
+        val acceptedAuthorization = service.beginAuthorization(accepted.id)
+        assertIs<WalletIssuanceOutcome.Deferred>(
+            service.continueAuthorization(
+                WalletIssuanceAuthorizationCallback(
+                    accepted.id,
+                    "${callback(acceptedAuthorization, "accepted")}&iss=https%3A%2F%2Fissuer.example",
+                )
+            )
+        )
+    }
+
+    @Test
+    fun strictProofPathUsesNonceEndpointSelectedKeyAndDpop() = runTest {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        var nonceCalls = 0
+        var credentialCalls = 0
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = true))
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(dpop = true, authorizationCode = false))
+                TOKEN_ENDPOINT -> {
+                    assertNotNull(request.headers["DPoP"])
+                    jsonResponse(
+                        """{"access_token":"access-token","token_type":"DPoP","c_nonce":"legacy-token-nonce"}"""
+                    )
+                }
+                NONCE_ENDPOINT -> {
+                    nonceCalls += 1
+                    assertEquals(null, request.headers[HttpHeaders.Authorization])
+                    assertEquals(null, request.headers["DPoP"])
+                    jsonResponse("""{"c_nonce":"endpoint-nonce"}""")
+                }
+                CREDENTIAL_ENDPOINT -> {
+                    credentialCalls += 1
+                    val body = Json.parseToJsonElement(request.bodyText()).jsonObject
+                    val proof = body["proofs"]!!.jsonObject[ProofType.JWT.value]!!.jsonArray.single().jsonPrimitive.content
+                    val proofHeader = jwtPart(proof, 0)
+                    val proofPayload = jwtPart(proof, 1)
+                    assertEquals("endpoint-nonce", proofPayload["nonce"]?.jsonPrimitive?.content)
+                    assertEquals(ISSUER, proofPayload["aud"]?.jsonPrimitive?.content)
+                    assertEquals("wallet-client", proofPayload["iss"]?.jsonPrimitive?.content)
+                    assertEquals(
+                        Json.parseToJsonElement(key.getPublicKey().exportJWK()).jsonObject,
+                        proofHeader["jwk"],
+                    )
+                    val dpop = assertNotNull(request.headers["DPoP"])
+                    val dpopPayload = jwtPart(dpop, 1)
+                    assertNotNull(dpopPayload["ath"])
+                    if (credentialCalls == 1) {
+                        respond(
+                            content = "{}",
+                            status = HttpStatusCode.Unauthorized,
+                            headers = headersOf(
+                                HttpHeaders.ContentType to listOf("application/json"),
+                                HttpHeaders.WWWAuthenticate to listOf("DPoP error=\"use_dpop_nonce\""),
+                                "DPoP-Nonce" to listOf("resource-nonce"),
+                            ),
+                        )
+                    } else {
+                        assertEquals("resource-nonce", dpopPayload["nonce"]?.jsonPrimitive?.content)
+                        jsonResponse(
+                            """{"transaction_id":"transaction-1","interval":7}""",
+                            HttpStatusCode.Accepted,
+                        )
+                    }
+                }
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(Wallet("test", staticKey = key), httpClient = client)
+        val session = service.start(preAuthorizedRequest())
+        val result = service.continuePreAuthorized(session.id)
+
+        val deferred = assertIs<WalletIssuanceOutcome.Deferred>(result)
+        assertEquals(7, deferred.credentials.single().intervalSeconds)
+        assertEquals(1, nonceCalls)
+        assertEquals(2, credentialCalls)
+        assertIs<WalletIssuanceOutcome.Cancelled>(service.cancel(deferred.sessionId))
+        assertEquals(
+            WalletIssuanceErrorCode.INVALID_SESSION,
+            assertIs<WalletIssuanceOutcome.Failed>(
+                service.resumeDeferred(deferred.credentials.single().id)
+            ).error.code,
+        )
+    }
+
+    @Test
+    fun proofRequiredWithoutNonceEndpointOmitsNonceAndIgnoresTokenNonce() = runTest {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        var credentialCalls = 0
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = true, nonceEndpoint = false))
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                TOKEN_ENDPOINT -> jsonResponse(
+                    """{"access_token":"must-not-be-a-proof-nonce","token_type":"Bearer","c_nonce":"legacy-token-nonce"}"""
+                )
+                CREDENTIAL_ENDPOINT -> {
+                    credentialCalls += 1
+                    val body = Json.parseToJsonElement(request.bodyText()).jsonObject
+                    val proof = body["proofs"]!!.jsonObject[ProofType.JWT.value]!!.jsonArray.single().jsonPrimitive.content
+                    val proofPayload = jwtPart(proof, 1)
+                    assertEquals(null, proofPayload["nonce"])
+                    assertEquals(ISSUER, proofPayload["aud"]?.jsonPrimitive?.content)
+                    assertEquals("wallet-client", proofPayload["iss"]?.jsonPrimitive?.content)
+                    jsonResponse(
+                        """{"transaction_id":"transaction-1","interval":7}""",
+                        HttpStatusCode.Accepted,
+                    )
+                }
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(Wallet("test", staticKey = key), httpClient = client)
+
+        val session = service.start(preAuthorizedRequest())
+        assertIs<WalletIssuanceOutcome.Deferred>(service.continuePreAuthorized(session.id))
+        assertEquals(1, credentialCalls)
+    }
+
+    @Test
+    fun anonymousPreAuthorizedProofOmitsIssClaim() = runTest {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        var credentialCalls = 0
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = true, nonceEndpoint = false))
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false, anonymousPreAuthorized = true))
+                TOKEN_ENDPOINT -> jsonResponse("""{"access_token":"access-token","token_type":"Bearer"}""")
+                CREDENTIAL_ENDPOINT -> {
+                    credentialCalls += 1
+                    val body = Json.parseToJsonElement(request.bodyText()).jsonObject
+                    val proof = body["proofs"]!!.jsonObject[ProofType.JWT.value]!!.jsonArray.single().jsonPrimitive.content
+                    val proofPayload = jwtPart(proof, 1)
+                    assertEquals(null, proofPayload["iss"])
+                    jsonResponse(
+                        """{"transaction_id":"transaction-1","interval":7}""",
+                        HttpStatusCode.Accepted,
+                    )
+                }
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(Wallet("test", staticKey = key), httpClient = client)
+
+        val session = service.start(preAuthorizedRequest())
+        assertIs<WalletIssuanceOutcome.Deferred>(service.continuePreAuthorized(session.id))
+        assertEquals(1, credentialCalls)
+    }
+
+    @Test
+    fun authorizationCodeProofWritesClientIdAsIss() = runTest {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        var credentialCalls = 0
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = true, nonceEndpoint = false))
+                AS_METADATA -> jsonResponse(authorizationServerMetadata())
+                TOKEN_ENDPOINT -> jsonResponse("""{"access_token":"access-token","token_type":"Bearer"}""")
+                CREDENTIAL_ENDPOINT -> {
+                    credentialCalls += 1
+                    val body = Json.parseToJsonElement(request.bodyText()).jsonObject
+                    val proof = body["proofs"]!!.jsonObject[ProofType.JWT.value]!!.jsonArray.single().jsonPrimitive.content
+                    val proofPayload = jwtPart(proof, 1)
+                    assertEquals("wallet-client", proofPayload["iss"]?.jsonPrimitive?.content)
+                    jsonResponse(
+                        """{"transaction_id":"transaction-1","interval":7}""",
+                        HttpStatusCode.Accepted,
+                    )
+                }
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(Wallet("test", staticKey = key), httpClient = client)
+        val session = service.start(authRequest())
+        val authorization = service.beginAuthorization(session.id)
+        assertIs<WalletIssuanceOutcome.Deferred>(
+            service.continueAuthorization(
+                WalletIssuanceAuthorizationCallback(session.id, callback(authorization, "authorization-code")),
+            )
+        )
+        assertEquals(1, credentialCalls)
+    }
+
+    @Test
+    fun authorizationSessionSurvivesServiceRecreation() = runTest {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        val records = RecordingSessionStore()
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(authorizationServerMetadata())
+                TOKEN_ENDPOINT -> jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                CREDENTIAL_ENDPOINT -> jsonResponse(
+                    """{"transaction_id":"transaction-1","interval":5}""",
+                    HttpStatusCode.Accepted,
+                )
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val wallet = Wallet("durable", staticKey = key)
+        val startedBy = WalletIssuanceSessionService(wallet, sessionStore = records, httpClient = client)
+        val session = startedBy.start(authRequest())
+        val authorization = startedBy.beginAuthorization(session.id)
+        assertTrue("codeVerifier" !in Json.encodeToString(session))
+
+        val resumedBy = WalletIssuanceSessionService(wallet, sessionStore = records, httpClient = client)
+        val outcome = resumedBy.continueAuthorization(
+            WalletIssuanceAuthorizationCallback(session.id, callback(authorization, "after-recreation"))
+        )
+
+        assertIs<WalletIssuanceOutcome.Deferred>(outcome)
+        assertTrue(records.records.values.any {
+            it.kind == WalletIssuanceSessionRecordKind.DEFERRED_CREDENTIAL && it.sessionId == session.id
+        })
+        assertTrue(records.records.values.none {
+            it.kind == WalletIssuanceSessionRecordKind.ACTIVE_SESSION && it.sessionId == session.id
+        })
+    }
+
+    @Test
+    fun independentGrantContinuationsCannotExchangeTwiceOrReleaseTheWinningClaim() = runTest {
+        for (authorizationCode in listOf(false, true)) {
+            val key = JWKKey.generate(KeyType.secp256r1)
+            val records = RecordingSessionStore()
+            val firstClaimStarted = CompletableDeferred<Unit>()
+            val releaseFirstClaim = CompletableDeferred<Unit>()
+            var blockFirstClaim = false
+            val store = object : AtomicWalletIssuanceSessionStore by records {
+                override suspend fun compareAndSet(expected: WalletIssuanceSessionRecord,
+                    replacement: WalletIssuanceSessionRecord?): Boolean {
+                    if (blockFirstClaim && replacement?.kind == WalletIssuanceSessionRecordKind.ACTIVE_SESSION &&
+                        "\"state\":\"PROCESSING\"" in replacement.payload) {
+                        blockFirstClaim = false
+                        firstClaimStarted.complete(Unit)
+                        releaseFirstClaim.await()
+                    }
+                    return records.compareAndSet(expected, replacement)
+                }
+            }
+            val tokenStarted = CompletableDeferred<Unit>()
+            val releaseToken = CompletableDeferred<Unit>()
+            var tokenCalls = 0
+            var credentialCalls = 0
+            val client = client { request ->
+                when (request.url.toString()) {
+                    ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                    AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = authorizationCode))
+                    TOKEN_ENDPOINT -> {
+                        tokenCalls++
+                        tokenStarted.complete(Unit)
+                        releaseToken.await()
+                        jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                    }
+                    CREDENTIAL_ENDPOINT -> {
+                        credentialCalls++
+                        jsonResponse("""{"transaction_id":"transaction-1","interval":5}""", HttpStatusCode.Accepted)
+                    }
+                    else -> respondError(HttpStatusCode.NotFound)
+                }
+            }
+            val wallet = Wallet("grant-race", staticKey = key)
+            fun runtime() = WalletIssuanceSessionService(wallet, sessionStore = store, httpClient = client)
+            val stale = runtime()
+            val session = stale.start(if (authorizationCode) authRequest() else preAuthorizedRequest())
+            val authorization = if (authorizationCode) stale.beginAuthorization(session.id) else null
+            suspend fun WalletIssuanceSessionService.proceed() = if (authorization != null)
+                continueAuthorization(WalletIssuanceAuthorizationCallback(session.id, callback(authorization, "code")))
+                else continuePreAuthorized(session.id)
+
+            blockFirstClaim = true
+            val losingCall = async { stale.proceed() }
+            firstClaimStarted.await()
+            val winningCall = async { runtime().proceed() }
+            tokenStarted.await()
+            val claimed = records.records.values.single()
+            releaseFirstClaim.complete(Unit)
+            assertEquals(WalletIssuanceErrorCode.REMOTE_OUTCOME_UNCERTAIN,
+                assertIs<WalletIssuanceOutcome.Failed>(losingCall.await()).error.code)
+            assertEquals(claimed, records.records.values.single())
+            val observer = runtime()
+            assertEquals(WalletIssuanceErrorCode.REMOTE_OUTCOME_UNCERTAIN,
+                assertIs<WalletIssuanceOutcome.Failed>(observer.proceed()).error.code)
+            assertEquals(WalletIssuanceErrorCode.REMOTE_OUTCOME_UNCERTAIN,
+                assertIs<WalletIssuanceOutcome.Failed>(observer.cancel(session.id)).error.code)
+            assertFailsWith<IllegalStateException> { observer.clearSessions() }
+            assertEquals(claimed, records.records.values.single())
+            releaseToken.complete(Unit)
+            assertIs<WalletIssuanceOutcome.Deferred>(winningCall.await())
+            assertEquals(WalletIssuanceErrorCode.INVALID_SESSION,
+                assertIs<WalletIssuanceOutcome.Failed>(stale.proceed()).error.code)
+            assertEquals(1, tokenCalls)
+            assertEquals(1, credentialCalls)
+            assertEquals(WalletIssuanceSessionRecordKind.DEFERRED_CREDENTIAL, records.records.values.single().kind)
+        }
+    }
+
+    @Test
+    fun independentAuthorizationStartsCannotCreateTwoBrowserRequests() = runTest {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        val records = RecordingSessionStore()
+        val parStarted = CompletableDeferred<Unit>()
+        val releasePar = CompletableDeferred<Unit>()
+        var parCalls = 0
+        var tokenCalls = 0
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(buildJsonObject {
+                    Json.parseToJsonElement(authorizationServerMetadata()).jsonObject.forEach { (key, value) -> put(key, value) }
+                    put("pushed_authorization_request_endpoint", PAR_ENDPOINT)
+                    put("require_pushed_authorization_requests", true)
+                }.toString())
+                PAR_ENDPOINT -> {
+                    parCalls++
+                    parStarted.complete(Unit)
+                    releasePar.await()
+                    jsonResponse("""{"request_uri":"urn:example:par:1","expires_in":60}""", HttpStatusCode.Created)
+                }
+                TOKEN_ENDPOINT -> {
+                    tokenCalls++
+                    jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                }
+                CREDENTIAL_ENDPOINT -> jsonResponse(
+                    """{"transaction_id":"transaction-1","interval":5}""", HttpStatusCode.Accepted)
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val wallet = Wallet("authorization-start-race", staticKey = key)
+        val original = WalletIssuanceSessionService(wallet, sessionStore = records, httpClient = client)
+        val session = original.start(authRequest())
+        val restored = WalletIssuanceSessionService(wallet, sessionStore = records, httpClient = client)
+        val winningCall = async { restored.beginAuthorization(session.id) }
+        parStarted.await()
+        val claimed = records.records.values.single()
+        assertFailsWith<Exception> { original.beginAuthorization(session.id) }
+        assertEquals(claimed, records.records.values.single())
+        assertFailsWith<IllegalStateException> { original.clearSessions() }
+        releasePar.complete(Unit)
+        val authorization = winningCall.await()
+        assertIs<WalletIssuanceOutcome.Deferred>(original.continueAuthorization(
+            WalletIssuanceAuthorizationCallback(session.id, callback(authorization, "code"))))
+        assertEquals(1, parCalls)
+        assertEquals(1, tokenCalls)
+    }
+
+    @Test
+    fun cancellationWhilePersistingTransitionInvalidatesSession() = runTest {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        val records = BlockingTransitionSessionStore()
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(
+            wallet = Wallet("transition-cancellation", staticKey = key),
+            sessionStore = records,
+            httpClient = client,
+        )
+        val session = service.start(preAuthorizedRequest())
+
+        val continuation = async { service.continuePreAuthorized(session.id) }
+        records.processingWriteStarted.await()
+        continuation.cancel()
+
+        assertFailsWith<CancellationException> { continuation.await() }
+        assertTrue(records.records.isEmpty())
+        assertEquals(
+            WalletIssuanceErrorCode.INVALID_SESSION,
+            assertIs<WalletIssuanceOutcome.Failed>(service.continuePreAuthorized(session.id)).error.code,
+        )
+    }
+
+    @Test
+    fun processingSessionReportsUncertaintyWithoutReleasingItsClaimAfterRecreation() = runTest {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        val records = RecordingSessionStore()
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val wallet = Wallet("interrupted-transition", staticKey = key)
+        val session = WalletIssuanceSessionService(wallet, sessionStore = records, httpClient = client)
+            .start(preAuthorizedRequest())
+        val active = records.records.values.single()
+        val processingPayload = active.payload.replace("\"state\":\"AWAITING_ACCEPTANCE\"", "\"state\":\"PROCESSING\"")
+        assertTrue(processingPayload != active.payload)
+        records.records[active.id] = active.copy(payload = processingPayload)
+
+        val restored = WalletIssuanceSessionService(wallet, sessionStore = records, httpClient = client)
+        val outcome = restored.continuePreAuthorized(session.id)
+
+        assertEquals(
+            WalletIssuanceErrorCode.REMOTE_OUTCOME_UNCERTAIN,
+            assertIs<WalletIssuanceOutcome.Failed>(outcome).error.code,
+        )
+        assertEquals(processingPayload, records.records.values.single().payload)
+        assertEquals(WalletIssuanceErrorCode.REMOTE_OUTCOME_UNCERTAIN,
+            assertIs<WalletIssuanceOutcome.Failed>(restored.cancel(session.id)).error.code)
+        assertFailsWith<IllegalStateException> { restored.clearSessions() }
+        assertEquals(processingPayload, records.records.values.single().payload)
+    }
+
+    @Test
+    fun closingWalletWhileAnOfferResolvesCannotPublishALateSession() = runTest {
+        val metadataStarted = CompletableDeferred<Unit>()
+        val releaseMetadata = CompletableDeferred<Unit>()
+        val key = JWKKey.generate(KeyType.secp256r1)
+        val records = RecordingSessionStore()
+        var metadataCalls = 0
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> {
+                    metadataCalls++
+                    metadataStarted.complete(Unit)
+                    releaseMetadata.await()
+                    jsonResponse(issuerMetadata(proofRequired = false))
+                }
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                else -> error("No token or credential request is permitted")
+            }
+        }
+        val wallet = Wallet("closed-wallet", staticKey = key)
+        val runtime = WalletIssuanceSessionState(wallet.id, records)
+        val original = WalletIssuanceSessionService(wallet, runtimeState = runtime, httpClient = client)
+        val pending = async { runCatching { original.start(preAuthorizedRequest()) } }
+        metadataStarted.await()
+        original.closeSessions()
+        releaseMetadata.complete(Unit)
+        assertIs<IllegalStateException>(pending.await().exceptionOrNull())
+        val other = WalletIssuanceSessionService(wallet, runtimeState = runtime, httpClient = client)
+        assertFailsWith<IllegalStateException> { other.start(preAuthorizedRequest()) }
+        other.clearSessions()
+        assertFailsWith<IllegalStateException> { original.start(preAuthorizedRequest()) }
+        assertEquals(1, metadataCalls)
+        assertTrue(records.records.isEmpty())
+    }
+
+    @Test
+    fun clearSessionsRemovesActiveAndDeferredContinuations() = runTest {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        val records = RecordingSessionStore()
+        var authorizationServerMetadataCalls = 0
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(
+                    authorizationServerMetadata(authorizationCode = authorizationServerMetadataCalls++ == 0)
+                )
+                TOKEN_ENDPOINT -> jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                CREDENTIAL_ENDPOINT -> jsonResponse(
+                    """{"transaction_id":"transaction-1","interval":5}""",
+                    HttpStatusCode.Accepted,
+                )
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(
+            wallet = Wallet("clear-sessions", staticKey = key),
+            sessionStore = records,
+            httpClient = client,
+        )
+        val authorization = service.start(authRequest())
+        val authorizationRequest = service.beginAuthorization(authorization.id)
+        val preAuthorized = service.start(preAuthorizedRequest())
+        val deferred = assertIs<WalletIssuanceOutcome.Deferred>(
+            service.continuePreAuthorized(preAuthorized.id)
+        )
+        assertEquals(
+            setOf(
+                WalletIssuanceSessionRecordKind.ACTIVE_SESSION,
+                WalletIssuanceSessionRecordKind.DEFERRED_CREDENTIAL,
+            ),
+            records.records.values.map { it.kind }.toSet(),
+        )
+
+        service.clearSessions()
+
+        assertTrue(records.records.isEmpty())
+        assertEquals(
+            WalletIssuanceErrorCode.INVALID_SESSION,
+            assertIs<WalletIssuanceOutcome.Failed>(
+                service.continueAuthorization(
+                    WalletIssuanceAuthorizationCallback(
+                        authorization.id,
+                        callback(authorizationRequest, "after-clear"),
+                    )
+                )
+            ).error.code,
+        )
+        assertEquals(
+            WalletIssuanceErrorCode.INVALID_SESSION,
+            assertIs<WalletIssuanceOutcome.Failed>(
+                service.resumeDeferred(deferred.credentials.single().id)
+            ).error.code,
+        )
+    }
+
+    @Test
+    fun deferredMdocCanBeResumedStoredAndBound() = runTest {
+        val holderKey = crypto2SigningKey("deferred-holder")
+        val keyStore = InMemoryKeyStore().apply { addCrypto2Key(holderKey) }
+        val credential = mdocCredential(holderKey)
+        val credentialStore = RecordingCredentialStore()
+        var deferredRequests = 0
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false).replace("\"format\":\"jwt_vc_json\"", "\"format\":\"mso_mdoc\",\"doctype\":\"$MDOC_DOCTYPE\""))
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                TOKEN_ENDPOINT -> jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                CREDENTIAL_ENDPOINT -> jsonResponse(
+                    """{"transaction_id":"transaction-1","interval":1}""",
+                    HttpStatusCode.Accepted,
+                )
+                DEFERRED_ENDPOINT -> {
+                    deferredRequests++
+                    if (deferredRequests == 1) {
+                        jsonResponse("""{"error":"issuance_pending","interval":1}""", HttpStatusCode.BadRequest)
+                    } else {
+                        jsonResponse("""{"credentials":[{"credential":${Json.encodeToString(credential)}}]}""")
+                    }
+                }
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        var current = Clock.System.now()
+        val service = WalletIssuanceSessionService(
+            Wallet(
+                "deferred",
+                keyStores = listOf(keyStore),
+                credentialStores = listOf(credentialStore),
+            ),
+            httpClient = client,
+            now = { current },
+        )
+
+        val session = service.start(preAuthorizedRequest().copy(keyId = holderKey.id.value))
+        val deferred = assertIs<WalletIssuanceOutcome.Deferred>(service.continuePreAuthorized(session.id))
+        val continuation = deferred.credentials.single().id
+        current += 1.seconds
+        assertIs<WalletIssuanceOutcome.Deferred>(service.resumeDeferred(continuation))
+        current += 1.seconds
+        val stored = assertIs<WalletIssuanceOutcome.Stored>(
+            service.resumeDeferred(deferred.credentials.single().id)
+        )
+
+        assertEquals(stored.credentialIds, credentialStore.credentials.map { it.id })
+        assertEquals(
+            HolderKeyBindingOrigin.ISSUANCE,
+            credentialStore.credentials.single().holderKeyBinding?.origin,
+        )
+        assertEquals(2, deferredRequests)
+        val consumed = assertIs<WalletIssuanceOutcome.Failed>(service.resumeDeferred(continuation))
+        assertEquals(WalletIssuanceErrorCode.INVALID_SESSION, consumed.error.code)
+        assertEquals(2, deferredRequests, "A consumed continuation must not replay the credential request")
+    }
+
+    @Test
+    fun issuedMdocMustMatchTheRequestedDocumentType() = runTest {
+        val holderKey = crypto2SigningKey("mdoc-doctype")
+        val keyStore = InMemoryKeyStore().apply { addCrypto2Key(holderKey) }
+        val wallet = Wallet("mdoc-doctype", keyStores = listOf(keyStore), credentialStores = listOf(InMemoryCredentialStore()))
+        val material = requireNotNull(wallet.resolveKeyMaterial(holderKey.id.value, setOf(KeyUsage.SIGN)))
+        val credential = mdocCredential(holderKey)
+        val binding = listOf(ResolvedCredentialHolderBinding(material, null))
+        val stored = wallet.prepareIssuedCredentials(
+            rawCredentials = listOf(credential),
+            bindings = binding,
+            label = null,
+            metadata = null,
+            proofRequired = false,
+            expectedConfiguration = CredentialConfiguration(format = CredentialFormat.MSO_MDOC, doctype = MDOC_DOCTYPE),
+        )
+        assertEquals(MDOC_DOCTYPE, (stored.single().credential as MdocsCredential).docType)
+
+        val wrongType = assertFailsWith<IllegalArgumentException> {
+            wallet.prepareIssuedCredentials(
+                rawCredentials = listOf(credential),
+                bindings = binding,
+                label = null,
+                metadata = null,
+                proofRequired = false,
+                expectedConfiguration = CredentialConfiguration(format = CredentialFormat.MSO_MDOC, doctype = "org.example.other"),
+            )
+        }
+        assertContains(wrongType.message ?: "", "document type")
+
+        val wrongFormat = assertFailsWith<IllegalArgumentException> {
+            wallet.prepareIssuedCredentials(
+                rawCredentials = listOf(credential),
+                bindings = binding,
+                label = null,
+                metadata = null,
+                proofRequired = false,
+                expectedConfiguration = CredentialConfiguration(format = CredentialFormat.JWT_VC_JSON_LD),
+            )
+        }
+        assertContains(wrongFormat.message ?: "", "format does not match")
+    }
+
+    @Test
+    fun localizedIssuancePreviewAndDeferredLabelStayConsistentAfterServiceRecreation() = runTest {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        val credential = key.signJws(
+            """{"iss":"https://issuer.example","sub":"did:key:holder","vc":{"@context":["https://www.w3.org/2018/credentials/v1"],"type":["VerifiableCredential","TestCredential"],"credentialSubject":{"id":"did:key:holder"}}}"""
+                .encodeToByteArray()
+        )
+        val records = RecordingSessionStore()
+        val credentialStore = RecordingCredentialStore()
+        val localizedMetadata = issuerMetadata(proofRequired = false)
+            .replace(
+                "\"credential_endpoint\":\"$CREDENTIAL_ENDPOINT\",",
+                "\"display\":[{\"name\":\"English Issuer\",\"locale\":\"en\"},{\"name\":\"Deutscher Aussteller\",\"locale\":\"de\",\"logo\":{\"uri\":\"https://issuer.example/de.png\",\"alt_text\":\"Aussteller-Logo\"}}],\"credential_endpoint\":\"$CREDENTIAL_ENDPOINT\",",
+            )
+            .replace(
+                "\"credential_definition\":{\"type\":[\"VerifiableCredential\",\"TestCredential\"]}",
+                "\"credential_metadata\":{\"display\":[{\"name\":\"English Credential\",\"locale\":\"en\",\"description\":\"English description\"},{\"name\":\"Deutscher Nachweis\",\"locale\":\"de\",\"description\":\"Deutsche Beschreibung\",\"logo\":{\"uri\":\"https://issuer.example/credential-de.png\",\"alt_text\":\"Nachweis-Logo\"}}]},\"credential_definition\":{\"type\":[\"VerifiableCredential\",\"TestCredential\"]}",
+            )
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> {
+                    assertEquals("de-AT", request.headers[HttpHeaders.AcceptLanguage])
+                    jsonResponse(localizedMetadata)
+                }
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                TOKEN_ENDPOINT -> jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                CREDENTIAL_ENDPOINT -> jsonResponse(
+                    """{"transaction_id":"transaction-1","interval":1}""",
+                    HttpStatusCode.Accepted,
+                )
+                DEFERRED_ENDPOINT -> jsonResponse(
+                    """{"credentials":[{"credential":${Json.encodeToString(credential)}}]}""",
+                )
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val wallet = Wallet("localized", staticKey = key, credentialStores = listOf(credentialStore))
+        var current = Clock.System.now()
+        val startedBy = WalletIssuanceSessionService(wallet, sessionStore = records, httpClient = client, now = { current })
+
+        val session = startedBy.start(preAuthorizedRequest(), preferredLocales = listOf("de-AT"))
+        assertEquals("Deutscher Aussteller", session.offer.issuer.name)
+        assertEquals("https://issuer.example/de.png", session.offer.issuer.logoUri)
+        assertEquals("Deutscher Nachweis", session.offer.credentials.single().name)
+        assertEquals("Deutsche Beschreibung", session.offer.credentials.single().descriptionText)
+        assertEquals("Nachweis-Logo", session.offer.credentials.single().logoAltText)
+        assertFalse(records.records.values.single().payload.contains("preferredLocales"))
+
+        val resumedBy = WalletIssuanceSessionService(wallet, sessionStore = records, httpClient = client, now = { current })
+        val deferred = assertIs<WalletIssuanceOutcome.Deferred>(resumedBy.continuePreAuthorized(session.id))
+        current += 1.seconds
+        assertIs<WalletIssuanceOutcome.Stored>(resumedBy.resumeDeferred(deferred.credentials.single().id))
+
+        assertEquals("Deutscher Nachweis", credentialStore.credentials.single().label)
+    }
+
+    @Test
+    fun mdocPreviewSelectsLocalizedNameLogoAltTextAndDescription() = runTest {
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> {
+                    assertEquals("de-AT", request.headers[HttpHeaders.AcceptLanguage])
+                    jsonResponse(
+                        """
+                        {
+                          "credential_issuer":"$ISSUER",
+                          "credential_endpoint":"$CREDENTIAL_ENDPOINT",
+                          "credential_configurations_supported":{
+                            "mdl":{
+                              "format":"mso_mdoc",
+                              "doctype":"org.iso.18013.5.1.mDL",
+                              "credential_metadata":{"display":[
+                                {"name":"Mobile Driving Licence","locale":"en","description":"English description","logo":{"uri":"https://issuer.example/mdl-en.png","alt_text":"English licence logo"}},
+                                {"name":"Mobiler Fuehrerschein","locale":"de","description":"Deutsche Beschreibung","logo":{"uri":"https://issuer.example/mdl-de.png","alt_text":"Fuehrerschein-Logo"}}
+                              ]}
+                            }
+                          }
+                        }
+                        """.trimIndent(),
+                    )
+                }
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(
+            Wallet("localized-mdoc", staticKey = JWKKey.generate(KeyType.secp256r1)),
+            httpClient = client,
+        )
+
+        val preview = service.start(preAuthorizedRequest(configurationIds = listOf("mdl")), listOf("de-AT"))
+        val credential = preview.offer.credentials.single()
+
+        assertEquals("mso_mdoc", credential.format)
+        assertEquals("org.iso.18013.5.1.mDL", credential.doctype)
+        assertEquals("Mobiler Fuehrerschein", credential.name)
+        assertEquals("Deutsche Beschreibung", credential.descriptionText)
+        assertEquals("https://issuer.example/mdl-de.png", credential.logoUri)
+        assertEquals("Fuehrerschein-Logo", credential.logoAltText)
+    }
+
+    @Test
+    fun cancellationWhilePublishingResolvedEventDoesNotStrandSession() = runTest {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        val records = RecordingSessionStore()
+        val eventStarted = CompletableDeferred<Unit>()
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(
+            wallet = Wallet("event-cancellation", staticKey = key),
+            onEvent = {
+                eventStarted.complete(Unit)
+                kotlinx.coroutines.awaitCancellation()
+            },
+            sessionStore = records,
+            httpClient = client,
+        )
+
+        val start = async { service.start(preAuthorizedRequest()) }
+        eventStarted.await()
+        start.cancel()
+
+        assertFailsWith<CancellationException> { start.await() }
+        assertTrue(records.records.isEmpty())
+    }
+
+    @Test
+    fun coroutineCancellationIsNotConvertedIntoAProtocolFailure() = runTest {
+        val tokenStarted = CompletableDeferred<Unit>()
+        val service = service { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                TOKEN_ENDPOINT -> {
+                    tokenStarted.complete(Unit)
+                    kotlinx.coroutines.awaitCancellation()
+                }
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val session = service.start(preAuthorizedRequest())
+        val continuation = async { service.continuePreAuthorized(session.id) }
+        tokenStarted.await()
+        continuation.cancel()
+
+        assertFailsWith<CancellationException> { continuation.await() }
+        assertEquals(
+            WalletIssuanceErrorCode.INVALID_SESSION,
+            assertIs<WalletIssuanceOutcome.Failed>(service.continuePreAuthorized(session.id)).error.code,
+        )
+    }
+
+    @Test
+    fun proofPrefersHolderDidBoundToSelectedKey() = runTest {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        val holderDid = "did:jwk:holder"
+        val holderDidKeyId = "$holderDid#0"
+        val didStore = InMemoryDidStore().also { store ->
+            store.addDid(
+                WalletDidEntry(
+                    did = holderDid,
+                    document = didDocument(holderDid, holderDidKeyId, key),
+                )
+            )
+        }
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(
+                    issuerMetadata(proofRequired = true)
+                        .replace(
+                            "\"cryptographic_binding_methods_supported\":[\"jwk\"]",
+                            "\"cryptographic_binding_methods_supported\":[\"jwk\",\"did:jwk\"]",
+                        )
+                )
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                TOKEN_ENDPOINT -> jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                NONCE_ENDPOINT -> jsonResponse("""{"c_nonce":"endpoint-nonce"}""")
+                CREDENTIAL_ENDPOINT -> {
+                    val body = Json.parseToJsonElement(request.bodyText()).jsonObject
+                    val proof = body["proofs"]!!.jsonObject[ProofType.JWT.value]!!.jsonArray.single().jsonPrimitive.content
+                    val proofHeader = jwtPart(proof, 0)
+                    assertEquals(holderDidKeyId, proofHeader["kid"]?.jsonPrimitive?.content)
+                    assertEquals(null, proofHeader["jwk"])
+                    jsonResponse("""{"transaction_id":"transaction-1","interval":5}""", HttpStatusCode.Accepted)
+                }
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(
+            wallet = Wallet("test", staticKey = key, didStore = didStore),
+            httpClient = client,
+        )
+
+        val session = service.start(preAuthorizedRequest().copy(did = holderDid))
+        assertIs<WalletIssuanceOutcome.Deferred>(service.continuePreAuthorized(session.id))
+    }
+
+    @Test
+    fun proofNeverUsesHolderDidBoundToAnotherKey() = runTest {
+        val selectedKey = JWKKey.generate(KeyType.secp256r1)
+        val otherKey = JWKKey.generate(KeyType.secp256r1)
+        val holderDid = "did:jwk:other-holder"
+        val didStore = InMemoryDidStore().also { store ->
+            store.addDid(
+                WalletDidEntry(
+                    did = holderDid,
+                    document = didDocument(holderDid, "$holderDid#0", otherKey),
+                )
+            )
+        }
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(
+                    issuerMetadata(proofRequired = true)
+                        .replace(
+                            "\"cryptographic_binding_methods_supported\":[\"jwk\"]",
+                            "\"cryptographic_binding_methods_supported\":[\"jwk\",\"did:jwk\"]",
+                        )
+                )
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                TOKEN_ENDPOINT -> jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                NONCE_ENDPOINT -> jsonResponse("""{"c_nonce":"endpoint-nonce"}""")
+                CREDENTIAL_ENDPOINT -> {
+                    val body = Json.parseToJsonElement(request.bodyText()).jsonObject
+                    val proof = body["proofs"]!!.jsonObject[ProofType.JWT.value]!!.jsonArray.single().jsonPrimitive.content
+                    val proofHeader = jwtPart(proof, 0)
+                    assertEquals(null, proofHeader["kid"])
+                    assertEquals(
+                        Json.parseToJsonElement(selectedKey.getPublicKey().exportJWK()).jsonObject,
+                        proofHeader["jwk"],
+                    )
+                    jsonResponse("""{"transaction_id":"transaction-1","interval":5}""", HttpStatusCode.Accepted)
+                }
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(
+            wallet = Wallet("test", staticKey = selectedKey, didStore = didStore),
+            httpClient = client,
+        )
+
+        val session = service.start(preAuthorizedRequest().copy(did = holderDid))
+        assertIs<WalletIssuanceOutcome.Deferred>(service.continuePreAuthorized(session.id))
+    }
+
+    @Test
+    fun immediateCredentialIsParsedStoredAndReturned() = runTest {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        val credential = key.signJws(
+            """{"iss":"https://issuer.example","sub":"did:key:holder","vc":{"@context":["https://www.w3.org/2018/credentials/v1"],"type":["VerifiableCredential","TestCredential"],"credentialSubject":{"id":"did:key:holder","given_name":"Ada"}}}"""
+                .encodeToByteArray()
+        )
+        val store = RecordingCredentialStore()
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                TOKEN_ENDPOINT -> jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                CREDENTIAL_ENDPOINT -> jsonResponse(
+                    buildJsonObject {
+                        put(
+                            "credentials",
+                            Json.parseToJsonElement("""[{"credential":${Json.encodeToString(credential)}}]"""),
+                        )
+                    }.toString()
+                )
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(
+            Wallet("test", staticKey = key, credentialStores = listOf(store)),
+            httpClient = client,
+        )
+
+        val session = service.start(preAuthorizedRequest())
+        val result = assertIs<WalletIssuanceOutcome.Stored>(service.continuePreAuthorized(session.id))
+
+        assertEquals(1, result.credentialIds.size)
+        assertEquals(result.credentialIds, store.credentials.map { it.id })
+    }
+
+    @Test
+    fun immediateCredentialPostsCredentialAccepted() = runTest {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        val credential = signedTestCredential(key)
+        val notifications = mutableListOf<String>()
+        val store = RecordingCredentialStore()
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadataWithNotification())
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                TOKEN_ENDPOINT -> jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                CREDENTIAL_ENDPOINT -> jsonResponse(issuedCredentialBody(credential))
+                NOTIFICATION_ENDPOINT -> {
+                    notifications += Json.parseToJsonElement(request.bodyText()).jsonObject
+                        .getValue("event").jsonPrimitive.content
+                    respond(content = "", status = HttpStatusCode.NoContent)
+                }
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(
+            Wallet("test", staticKey = key, credentialStores = listOf(store)),
+            httpClient = client,
+        )
+
+        val session = service.start(preAuthorizedRequest())
+        assertIs<WalletIssuanceOutcome.Stored>(service.continuePreAuthorized(session.id))
+        assertEquals(listOf("credential_accepted"), notifications)
+    }
+
+    @Test
+    fun partialBatchPostsOneCredentialFailure() = runTest {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        val credential = signedTestCredential(key)
+        val notifications = mutableListOf<String>()
+        val store = object : WalletCredentialStore {
+            val credentials = mutableListOf<StoredCredential>()
+            override suspend fun getCredential(id: String): StoredCredential? = credentials.find { it.id == id }
+            override suspend fun listCredentials(): Flow<StoredCredential> = flowOf(*credentials.toTypedArray())
+            override suspend fun addCredential(entry: StoredCredential) {
+                if (credentials.isNotEmpty()) error("second credential failed")
+                credentials += entry
+            }
+            override suspend fun removeCredential(id: String): Boolean = credentials.removeAll { it.id == id }
+        }
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadataWithNotification())
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                TOKEN_ENDPOINT -> jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                CREDENTIAL_ENDPOINT -> jsonResponse(
+                    buildJsonObject {
+                        put("notification_id", "notification-id")
+                        put("credentials", buildJsonArray {
+                            add(buildJsonObject { put("credential", credential) })
+                            add(buildJsonObject { put("credential", credential) })
+                        })
+                    }.toString()
+                )
+                NOTIFICATION_ENDPOINT -> {
+                    notifications += Json.parseToJsonElement(request.bodyText()).jsonObject
+                        .getValue("event").jsonPrimitive.content
+                    respond(content = "", status = HttpStatusCode.NoContent)
+                }
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(
+            Wallet("test", staticKey = key, credentialStores = listOf(store)),
+            httpClient = client,
+        )
+
+        val session = service.start(preAuthorizedRequest())
+        assertEquals(
+            WalletIssuanceErrorCode.STORAGE,
+            assertIs<WalletIssuanceOutcome.Failed>(service.continuePreAuthorized(session.id)).error.code,
+        )
+        assertEquals(listOf("credential_failure"), notifications)
+    }
+
+    @Test
+    fun deferredResumePostsCredentialAccepted() = runTest {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        val credential = signedTestCredential(key)
+        val notifications = mutableListOf<String>()
+        val store = RecordingCredentialStore()
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadataWithNotification())
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                TOKEN_ENDPOINT -> jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                CREDENTIAL_ENDPOINT -> jsonResponse(
+                    """{"transaction_id":"transaction-1","interval":1}""",
+                    HttpStatusCode.Accepted,
+                )
+                DEFERRED_ENDPOINT -> jsonResponse(issuedCredentialBody(credential))
+                NOTIFICATION_ENDPOINT -> {
+                    notifications += Json.parseToJsonElement(request.bodyText()).jsonObject
+                        .getValue("event").jsonPrimitive.content
+                    respond(content = "", status = HttpStatusCode.NoContent)
+                }
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        var current = Clock.System.now()
+        val service = WalletIssuanceSessionService(
+            Wallet("test", staticKey = key, credentialStores = listOf(store)),
+            httpClient = client,
+            now = { current },
+        )
+
+        val session = service.start(preAuthorizedRequest())
+        val deferred = assertIs<WalletIssuanceOutcome.Deferred>(service.continuePreAuthorized(session.id))
+        current += 1.seconds
+        assertIs<WalletIssuanceOutcome.Stored>(service.resumeDeferred(deferred.credentials.single().id))
+        assertEquals(listOf("credential_accepted"), notifications)
+    }
+
+    @Test
+    fun immediateStorageRetryPostsCredentialAccepted() = runTest {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        val credential = signedTestCredential(key)
+        val notifications = mutableListOf<String>()
+        val store = FailingThenRecordingCredentialStore()
+        val records = RecordingSessionStore()
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadataWithNotification())
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                TOKEN_ENDPOINT -> jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                CREDENTIAL_ENDPOINT -> jsonResponse(issuedCredentialBody(credential))
+                NOTIFICATION_ENDPOINT -> {
+                    notifications += Json.parseToJsonElement(request.bodyText()).jsonObject
+                        .getValue("event").jsonPrimitive.content
+                    respond(content = "", status = HttpStatusCode.NoContent)
+                }
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val wallet = Wallet("test", staticKey = key, credentialStores = listOf(store))
+        val startedBy = WalletIssuanceSessionService(
+            wallet,
+            sessionStore = records,
+            httpClient = client,
+        )
+
+        val session = startedBy.start(preAuthorizedRequest())
+        val failed = assertIs<WalletIssuanceOutcome.Failed>(startedBy.continuePreAuthorized(session.id))
+        assertEquals(WalletIssuanceErrorCode.STORAGE, failed.error.code)
+        assertEquals(listOf("credential_failure"), notifications)
+
+        val restored = WalletIssuanceSessionService(wallet, sessionStore = records, httpClient = client)
+        assertIs<WalletIssuanceOutcome.Stored>(
+            restored.resumeDeferred(failed.deferredCredentials.single().id),
+        )
+        assertEquals(listOf("credential_failure", "credential_accepted"), notifications)
+    }
+
+    @Test
+    fun deferredStorageRetryAfterRestartPostsDpopCredentialAccepted() = runTest {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        val credential = signedTestCredential(key)
+        val notifications = mutableListOf<String>()
+        val notificationAuthorizations = mutableListOf<String?>()
+        val notificationProofs = mutableListOf<String?>()
+        val store = FailingThenRecordingCredentialStore()
+        val records = RecordingSessionStore()
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadataWithNotification())
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(dpop = true, authorizationCode = false))
+                TOKEN_ENDPOINT -> {
+                    assertNotNull(request.headers["DPoP"])
+                    jsonResponse("""{"access_token":"access-token","token_type":"DPoP"}""")
+                }
+                CREDENTIAL_ENDPOINT -> jsonResponse(
+                    """{"transaction_id":"transaction-1","interval":1}""",
+                    HttpStatusCode.Accepted,
+                )
+                DEFERRED_ENDPOINT -> jsonResponse(issuedCredentialBody(credential))
+                NOTIFICATION_ENDPOINT -> {
+                    notifications += Json.parseToJsonElement(request.bodyText()).jsonObject
+                        .getValue("event").jsonPrimitive.content
+                    notificationAuthorizations += request.headers[HttpHeaders.Authorization]
+                    notificationProofs += request.headers["DPoP"]
+                    respond(content = "", status = HttpStatusCode.NoContent)
+                }
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        var current = Clock.System.now()
+        val wallet = Wallet("test", staticKey = key, credentialStores = listOf(store))
+        val startedBy = WalletIssuanceSessionService(
+            wallet,
+            sessionStore = records,
+            httpClient = client,
+            now = { current },
+        )
+
+        val session = startedBy.start(preAuthorizedRequest())
+        val deferred = assertIs<WalletIssuanceOutcome.Deferred>(startedBy.continuePreAuthorized(session.id))
+        current += 1.seconds
+        val failed = assertIs<WalletIssuanceOutcome.Failed>(
+            startedBy.resumeDeferred(deferred.credentials.single().id),
+        )
+        assertEquals(WalletIssuanceErrorCode.STORAGE, failed.error.code)
+        assertEquals(listOf("credential_failure"), notifications)
+        assertTrue(notificationAuthorizations.single()?.startsWith("DPoP ") == true)
+        assertNotNull(notificationProofs.single())
+
+        val restored = WalletIssuanceSessionService(
+            wallet,
+            sessionStore = records,
+            httpClient = client,
+            now = { current },
+        )
+        assertIs<WalletIssuanceOutcome.Stored>(
+            restored.resumeDeferred(failed.deferredCredentials.single().id),
+        )
+        assertEquals(listOf("credential_failure", "credential_accepted"), notifications)
+        assertTrue(notificationAuthorizations.all { it?.startsWith("DPoP ") == true })
+        assertEquals(2, notificationProofs.size)
+        assertTrue(notificationProofs.all { !it.isNullOrBlank() })
+    }
+
+    @Test
+    fun issuancePreviewAndStoredMetadataExposeCredentialCardDisplay() = runTest {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        val credential = key.signJws(
+            """{"iss":"https://issuer.example","sub":"did:key:holder","vc":{"@context":["https://www.w3.org/2018/credentials/v1"],"type":["VerifiableCredential","TestCredential"],"credentialSubject":{"id":"did:key:holder","given_name":"Ada"}}}"""
+                .encodeToByteArray()
+        )
+        val store = RecordingCredentialStore()
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadataWithCredentialDisplay())
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                TOKEN_ENDPOINT -> jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                CREDENTIAL_ENDPOINT -> jsonResponse(
+                    buildJsonObject {
+                        put(
+                            "credentials",
+                            Json.parseToJsonElement("""[{"credential":${Json.encodeToString(credential)}}]"""),
+                        )
+                    }.toString()
+                )
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(
+            Wallet("test", staticKey = key, credentialStores = listOf(store)),
+            httpClient = client,
+        )
+
+        val session = service.start(preAuthorizedRequest())
+        val preview = session.offer.credentials.single()
+        assertEquals("Personal ID", preview.name)
+        assertEquals("#12107c", preview.backgroundColor)
+        assertEquals("https://issuer.example/pid-bg.png", preview.backgroundImageUri)
+        assertEquals("#FFFFFF", preview.textColor)
+        assertEquals("https://issuer.example/pid.png", preview.logoUri)
+
+        val result = assertIs<WalletIssuanceOutcome.Stored>(service.continuePreAuthorized(session.id))
+        val stored = store.credentials.single { it.id == result.credentialIds.single() }
+        val credentialDisplay = stored.metadata!!
+            .getValue("credentialDisplay")
+            .jsonArray
+            .single()
+            .jsonObject
+        assertEquals("Personal ID", credentialDisplay.getValue("name").jsonPrimitive.content)
+        assertEquals("#12107c", credentialDisplay.getValue("background_color").jsonPrimitive.content)
+        assertEquals(
+            "https://issuer.example/pid-bg.png",
+            credentialDisplay.getValue("background_image").jsonObject.getValue("uri").jsonPrimitive.content,
+        )
+    }
+
+    @Test
+    fun separateRequestsStoreW3cJwtSdJwtVcAndMdocWithoutAppParsing() = runTest {
+        val issuerKey = JWKKey.generate(KeyType.secp256r1)
+        val holderKey = crypto2SigningKey("batch-holder")
+        val keyStore = InMemoryKeyStore().apply { addCrypto2Key(holderKey) }
+        val w3cJwt = issuerKey.signJws(
+            """{"iss":"https://issuer.example","sub":"did:key:holder","vc":{"@context":["https://www.w3.org/2018/credentials/v1"],"type":["VerifiableCredential","TestCredential"],"credentialSubject":{"id":"did:key:holder"}}}"""
+                .encodeToByteArray()
+        )
+        val issuedCredentials = listOf(
+            w3cJwt,
+            batchTestCredential(WalletKeyStoreEntry(holderKey.id.value, null, holderKey)),
+            mdocCredential(holderKey),
+        )
+        val configurationIds = listOf("w3c", "sdjwt", "mdoc")
+        val configurations = listOf(
+            """{"format":"jwt_vc_json","credential_definition":{"type":["VerifiableCredential","TestCredential"]}}""",
+            """{"format":"dc+sd-jwt","vct":"identity"}""",
+            """{"format":"mso_mdoc","doctype":"org.iso.18013.5.1.mDL"}""",
+        )
+        var credentialRequests = 0
+        val store = RecordingCredentialStore()
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(buildJsonObject {
+                    put("credential_issuer", ISSUER)
+                    put("credential_endpoint", CREDENTIAL_ENDPOINT)
+                    put("credential_configurations_supported", JsonObject(configurationIds.zip(configurations.map { Json.parseToJsonElement(it) }).toMap()))
+                }.toString())
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                TOKEN_ENDPOINT -> jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                CREDENTIAL_ENDPOINT -> {
+                    val config = Json.parseToJsonElement(request.bodyText()).jsonObject["credential_configuration_id"]!!.jsonPrimitive.content
+                    credentialRequests++
+                    jsonResponse(buildJsonObject {
+                        put("credentials", buildJsonArray {
+                            add(buildJsonObject { put("credential", issuedCredentials[configurationIds.indexOf(config)]) })
+                        })
+                    }.toString())
+                }
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(
+            Wallet("test", keyStores = listOf(keyStore), credentialStores = listOf(store)),
+            httpClient = client,
+        )
+
+        val session = service.start(preAuthorizedRequest(configurationIds).copy(keyId = holderKey.id.value))
+        val result = assertIs<WalletIssuanceOutcome.Stored>(service.continuePreAuthorized(session.id))
+
+        assertEquals(3, credentialRequests)
+        assertEquals(3, result.credentialIds.size)
+        assertEquals(3, store.credentials.size)
+        assertEquals(setOf("jwt_vc_json", "dc+sd-jwt", "mso_mdoc"), store.credentials.map { it.credential.format }.toSet())
+        assertEquals(
+            HolderKeyBindingOrigin.ISSUANCE,
+            store.credentials.single { it.credential.format == "mso_mdoc" }.holderKeyBinding?.origin,
+        )
+    }
+
+    @Test
+    fun advertisedDpopUsesTheTokenResponseToSelectResourceProtection() = runTest {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = true))
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(dpop = true, authorizationCode = false))
+                TOKEN_ENDPOINT -> {
+                    assertNotNull(request.headers["DPoP"])
+                    jsonResponse("""{"access_token":"access-token","token_type":"Bearer"}""")
+                }
+                NONCE_ENDPOINT -> jsonResponse("""{"c_nonce":"endpoint-nonce"}""")
+                CREDENTIAL_ENDPOINT -> {
+                    assertEquals("Bearer access-token", request.headers[HttpHeaders.Authorization])
+                    assertEquals(null, request.headers["DPoP"])
+                    assertNotNull(Json.parseToJsonElement(request.bodyText()).jsonObject["proofs"])
+                    jsonResponse(
+                        """{"transaction_id":"transaction-1","interval":7}""",
+                        HttpStatusCode.Accepted,
+                    )
+                }
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(Wallet("test", staticKey = key), httpClient = client)
+
+        val session = service.start(preAuthorizedRequest())
+        assertIs<WalletIssuanceOutcome.Deferred>(service.continuePreAuthorized(session.id))
+    }
+
+    @Test
+    fun requiredKeyAttestationStopsSessionBeforeCredentialRequestWithoutProvider() = runTest {
+        var credentialRequests = 0
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(
+                    issuerMetadata(proofRequired = true).replace(
+                        "\"proof_signing_alg_values_supported\":[\"ES256\"]",
+                        "\"proof_signing_alg_values_supported\":[\"ES256\"],\"key_attestations_required\":{}",
+                    )
+                )
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                TOKEN_ENDPOINT -> jsonResponse("""{"access_token":"access-token","token_type":"Bearer"}""")
+                NONCE_ENDPOINT -> jsonResponse("""{"c_nonce":"endpoint-nonce"}""")
+                CREDENTIAL_ENDPOINT -> {
+                    credentialRequests++
+                    respondError(HttpStatusCode.BadRequest)
+                }
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(
+            Wallet("test", staticKey = JWKKey.generate(KeyType.secp256r1)),
+            httpClient = client,
+        )
+
+        val session = service.start(preAuthorizedRequest())
+        assertIs<WalletIssuanceOutcome.Failed>(service.continuePreAuthorized(session.id))
+        assertEquals(0, credentialRequests)
+    }
+
+    @Test
+    fun dpopIsAppliedToPreAuthorizedGrantWithoutGrantAdvertisement() = runTest {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(
+                    authorizationServerMetadata(
+                        dpop = true,
+                        authorizationCode = false,
+                        advertiseSelectedGrant = false,
+                    )
+                )
+                TOKEN_ENDPOINT -> {
+                    assertNotNull(request.headers["DPoP"])
+                    jsonResponse("""{"access_token":"access-token","token_type":"Bearer"}""")
+                }
+                CREDENTIAL_ENDPOINT -> {
+                    assertEquals("Bearer access-token", request.headers[HttpHeaders.Authorization])
+                    assertEquals(null, request.headers["DPoP"])
+                    jsonResponse(
+                        """{"transaction_id":"transaction-1","interval":7}""",
+                        HttpStatusCode.Accepted,
+                    )
+                }
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(Wallet("test", staticKey = key), httpClient = client)
+
+        val session = service.start(preAuthorizedRequest())
+        assertIs<WalletIssuanceOutcome.Deferred>(service.continuePreAuthorized(session.id))
+    }
+
+    @Test
+    fun ed25519PreAuthorizedGrantNegotiatesEdDsaForDpop() = runTest {
+        var tokenDpop: String? = null
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(
+                    authorizationServerMetadata(
+                        dpop = true,
+                        authorizationCode = false,
+                        dpopAlgorithms = listOf("EdDSA"),
+                    )
+                )
+                TOKEN_ENDPOINT -> {
+                    tokenDpop = request.headers["DPoP"]
+                    jsonResponse("""{"access_token":"access-token","token_type":"DPoP"}""")
+                }
+                CREDENTIAL_ENDPOINT -> jsonResponse(
+                    """{"transaction_id":"transaction-1","interval":7}""",
+                    HttpStatusCode.Accepted,
+                )
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(
+            Wallet("test", staticKey = JWKKey.generate(KeyType.Ed25519)),
+            httpClient = client,
+        )
+
+        val session = service.start(preAuthorizedRequest())
+        assertIs<WalletIssuanceOutcome.Deferred>(service.continuePreAuthorized(session.id))
+        assertEquals("EdDSA", jwtPart(assertNotNull(tokenDpop), 0)["alg"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun advertisedDpopAddsAuthorizationDpopJkt() = runTest {
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(dpop = true))
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(
+            Wallet("test", staticKey = JWKKey.generate(KeyType.secp256r1)),
+            httpClient = client,
+        )
+
+        val session = service.start(authRequest())
+        val authorization = service.beginAuthorization(session.id)
+        assertNotNull(Url(authorization.url).parameters["dpop_jkt"])
+    }
+
+    @Test
+    fun ed25519AuthorizationNegotiatesEdDsaForDpop() = runTest {
+        var tokenDpop: String? = null
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(
+                    authorizationServerMetadata(dpop = true, dpopAlgorithms = listOf("EdDSA")),
+                )
+                TOKEN_ENDPOINT -> {
+                    tokenDpop = request.headers["DPoP"]
+                    jsonResponse("""{"access_token":"access-token","token_type":"Bearer"}""")
+                }
+                CREDENTIAL_ENDPOINT -> jsonResponse(
+                    """{"transaction_id":"transaction-1","interval":7}""",
+                    HttpStatusCode.Accepted,
+                )
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(
+            Wallet("test", staticKey = JWKKey.generate(KeyType.Ed25519)),
+            httpClient = client,
+        )
+
+        val session = service.start(authRequest())
+        val authorization = service.beginAuthorization(session.id)
+        assertNotNull(Url(authorization.url).parameters["dpop_jkt"])
+        assertIs<WalletIssuanceOutcome.Deferred>(
+            service.continueAuthorization(
+                WalletIssuanceAuthorizationCallback(session.id, callback(authorization, "authorization-code")),
+            )
+        )
+        assertEquals("EdDSA", jwtPart(assertNotNull(tokenDpop), 0)["alg"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun ed25519CredentialProofNegotiatesEdDsa() = runTest {
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(
+                    issuerMetadata(proofRequired = true, proofAlgorithms = listOf("EdDSA")),
+                )
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                TOKEN_ENDPOINT -> jsonResponse("""{"access_token":"access-token","token_type":"Bearer"}""")
+                NONCE_ENDPOINT -> jsonResponse("""{"c_nonce":"endpoint-nonce"}""")
+                CREDENTIAL_ENDPOINT -> {
+                    val body = Json.parseToJsonElement(request.bodyText()).jsonObject
+                    val proof = body["proofs"]!!.jsonObject[ProofType.JWT.value]!!.jsonArray.single().jsonPrimitive.content
+                    assertEquals("EdDSA", jwtPart(proof, 0)["alg"]?.jsonPrimitive?.content)
+                    jsonResponse("""{"transaction_id":"transaction-1","interval":7}""", HttpStatusCode.Accepted)
+                }
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(
+            Wallet("test", staticKey = JWKKey.generate(KeyType.Ed25519)),
+            httpClient = client,
+        )
+
+        val session = service.start(preAuthorizedRequest())
+        assertIs<WalletIssuanceOutcome.Deferred>(service.continuePreAuthorized(session.id))
+    }
+
+    @Test
+    fun authorizationDpopJktMatchesTokenProofKey() = runTest {
+        var tokenDpop: String? = null
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(dpop = true))
+                TOKEN_ENDPOINT -> {
+                    tokenDpop = request.headers["DPoP"]
+                    jsonResponse("""{"access_token":"access-token","token_type":"Bearer"}""")
+                }
+                CREDENTIAL_ENDPOINT -> jsonResponse(
+                    """{"transaction_id":"transaction-1","interval":7}""",
+                    HttpStatusCode.Accepted,
+                )
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(
+            Wallet("test", staticKey = JWKKey.generate(KeyType.secp256r1)),
+            httpClient = client,
+        )
+
+        val session = service.start(authRequest())
+        val authorization = service.beginAuthorization(session.id)
+        val authorizationJkt = assertNotNull(Url(authorization.url).parameters["dpop_jkt"])
+        assertIs<WalletIssuanceOutcome.Deferred>(
+            service.continueAuthorization(
+                WalletIssuanceAuthorizationCallback(session.id, callback(authorization, "authorization-code")),
+            )
+        )
+        val proofJwk = assertNotNull(jwtPart(assertNotNull(tokenDpop), 0)["jwk"])
+        val proofJkt = JWKKey.importJWK(proofJwk.toString()).getOrThrow().getPublicKey().getThumbprint()
+        assertEquals(authorizationJkt, proofJkt)
+    }
+
+    @Test
+    fun dpopIsAppliedToAuthorizationCodeWithoutGrantAdvertisement() = runTest {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        val client = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(
+                    """{"issuer":"$ISSUER","authorization_endpoint":"$AUTHORIZATION_ENDPOINT","token_endpoint":"$TOKEN_ENDPOINT","authorization_details_types_supported":["openid_credential"],"response_types_supported":["code"],"dpop_signing_alg_values_supported":["ES256"]}"""
+                )
+                TOKEN_ENDPOINT -> {
+                    assertNotNull(request.headers["DPoP"])
+                    jsonResponse("""{"access_token":"access-token","token_type":"Bearer"}""")
+                }
+                CREDENTIAL_ENDPOINT -> {
+                    assertEquals("Bearer access-token", request.headers[HttpHeaders.Authorization])
+                    assertEquals(null, request.headers["DPoP"])
+                    jsonResponse(
+                        """{"transaction_id":"transaction-1","interval":7}""",
+                        HttpStatusCode.Accepted,
+                    )
+                }
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val service = WalletIssuanceSessionService(Wallet("test", staticKey = key), httpClient = client)
+
+        val session = service.start(authRequest())
+        val authorization = service.beginAuthorization(session.id)
+        assertIs<WalletIssuanceOutcome.Deferred>(
+            service.continueAuthorization(
+                WalletIssuanceAuthorizationCallback(session.id, callback(authorization, "authorization-code"))
+            )
+        )
+    }
+
+    @Test
+    fun unsupportedDpopKeyIsRejectedBeforePushedAuthorizationRequest() = runTest {
+        var parCalls = 0
+        val service = service { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(
+                    """{"issuer":"$ISSUER","authorization_endpoint":"$AUTHORIZATION_ENDPOINT","token_endpoint":"$TOKEN_ENDPOINT","pushed_authorization_request_endpoint":"$PAR_ENDPOINT","authorization_details_types_supported":["openid_credential"],"response_types_supported":["code"],"dpop_signing_alg_values_supported":["RS256"]}"""
+                )
+                PAR_ENDPOINT -> {
+                    parCalls += 1
+                    jsonResponse("""{"request_uri":"urn:example:par:1","expires_in":60}""", HttpStatusCode.Created)
+                }
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+
+        val session = service.start(authRequest())
+        assertFailsWith<IllegalArgumentException> { service.beginAuthorization(session.id) }
+        assertEquals(0, parCalls)
+        assertEquals(
+            WalletIssuanceErrorCode.INVALID_SESSION,
+            assertIs<WalletIssuanceOutcome.Failed>(
+                service.continueAuthorization(
+                    WalletIssuanceAuthorizationCallback(session.id, "${REDIRECT_URI}?code=unused&state=unused")
+                )
+            ).error.code,
+        )
+    }
+
+    @Test
+    fun unsupportedDpopKeyInPreAuthorizedGrantFailsAsCryptoBeforeTokenRequest() = runTest {
+        var tokenCalls = 0
+        val service = WalletIssuanceSessionService(
+            Wallet("test", staticKey = JWKKey.generate(KeyType.Ed25519)),
+            httpClient = client { request ->
+                when (request.url.toString()) {
+                    ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                    AS_METADATA -> jsonResponse(
+                        authorizationServerMetadata(
+                            dpop = true,
+                            authorizationCode = false,
+                            dpopAlgorithms = listOf("RS256"),
+                        )
+                    )
+                    TOKEN_ENDPOINT -> {
+                        tokenCalls += 1
+                        jsonResponse("{\"access_token\":\"access\",\"token_type\":\"DPoP\"}")
+                    }
+                    else -> respondError(HttpStatusCode.NotFound)
+                }
+            },
+        )
+
+        val result = service.continuePreAuthorized(service.start(preAuthorizedRequest()).id)
+
+        assertEquals(WalletIssuanceErrorCode.CRYPTO, assertIs<WalletIssuanceOutcome.Failed>(result).error.code)
+        assertEquals(0, tokenCalls)
+    }
+
+    @Test
+    fun offerRetryRequiresAnExplicitDecisionAndSurvivesErrorCopies() {
+        val legacy = Json.decodeFromString<WalletIssuanceError>("""{"code":"ISSUER_RESPONSE","message":"Rejected"}""")
+        assertFalse(legacy.canRetryOffer)
+
+        val retryable = legacy.copy(canRetryOffer = true)
+        assertTrue(retryable.copy(message = "Correct the code").canRetryOffer)
+        assertEquals(retryable, Json.decodeFromString<WalletIssuanceError>(Json.encodeToString(retryable)))
+    }
+
+    @Test
+    fun lostTokenResponseAndRejectedSingleUseGrantEndOfferAcceptance() = runTest {
+        for (expectedCode in listOf(WalletIssuanceErrorCode.NETWORK, WalletIssuanceErrorCode.ISSUER_RESPONSE)) {
+            var tokenCalls = 0
+            val service = service { request ->
+                when (request.url.toString()) {
+                    ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                    AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                    TOKEN_ENDPOINT -> {
+                        tokenCalls++
+                        if (expectedCode == WalletIssuanceErrorCode.NETWORK) throw IOException("Token response lost")
+                        jsonResponse("""{"error":"invalid_grant"}""", HttpStatusCode.BadRequest)
+                    }
+                    else -> error("Unexpected request to ${request.url}")
+                }
+            }
+            val session = service.start(preAuthorizedRequest())
+            val first = assertIs<WalletIssuanceOutcome.Failed>(service.continuePreAuthorized(session.id))
+            assertEquals(expectedCode, first.error.code)
+            assertFalse(first.error.canRetryOffer)
+
+            val second = assertIs<WalletIssuanceOutcome.Failed>(service.continuePreAuthorized(session.id))
+            assertEquals(WalletIssuanceErrorCode.INVALID_SESSION, second.error.code)
+            assertFalse(second.error.canRetryOffer)
+            assertEquals(1, tokenCalls)
+        }
+    }
+
+    @Test
+    fun lostTokenResponseStillClosesTheOfferIfTheProcessingRecordCannotBeDeleted() = runTest {
+        val records = RecordingSessionStore()
+        val store = object : AtomicWalletIssuanceSessionStore by records {
+            override suspend fun compareAndSet(expected: WalletIssuanceSessionRecord, replacement: WalletIssuanceSessionRecord?): Boolean {
+                if (expected.kind == WalletIssuanceSessionRecordKind.ACTIVE_SESSION && replacement == null) {
+                    throw IOException("The store cannot delete the processing record")
+                }
+                return records.compareAndSet(expected, replacement)
+            }
+        }
+        var tokenCalls = 0
+        val service = service(sessionStore = store) { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                TOKEN_ENDPOINT -> {
+                    tokenCalls++
+                    throw IOException("Token response lost")
+                }
+                else -> error("Unexpected request to ${request.url}")
+            }
+        }
+        val session = service.start(preAuthorizedRequest())
+        val lost = assertIs<WalletIssuanceOutcome.Failed>(service.continuePreAuthorized(session.id))
+        assertEquals(WalletIssuanceErrorCode.NETWORK, lost.error.code)
+        assertFalse(lost.error.canRetryOffer)
+
+        val pending = assertIs<WalletIssuanceOutcome.Failed>(service.continuePreAuthorized(session.id))
+        assertEquals(WalletIssuanceErrorCode.REMOTE_OUTCOME_UNCERTAIN, pending.error.code)
+        assertFalse(pending.error.canRetryOffer)
+        assertEquals(1, tokenCalls)
+    }
+
+    @Test
+    fun storageFailurePermitsAnotherAcceptOnlyBeforeTheOfferIsClaimed() = runTest {
+        val records = RecordingSessionStore()
+        var failRead = false
+        val store = object : AtomicWalletIssuanceSessionStore by records {
+            override suspend fun get(id: String): WalletIssuanceSessionRecord? {
+                if (failRead) throw IOException("Store unavailable")
+                return records.get(id)
+            }
+
+            override suspend fun compareAndSet(expected: WalletIssuanceSessionRecord, replacement: WalletIssuanceSessionRecord?): Boolean {
+                if (replacement != null && Json.parseToJsonElement(replacement.payload).jsonObject["state"]?.jsonPrimitive?.content == "AWAITING_ACCEPTANCE") {
+                    throw IOException("Could not restore the offer")
+                }
+                return records.compareAndSet(expected, replacement)
+            }
+        }
+        val service = service(sessionStore = store) { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                else -> error("Unexpected request to ${request.url}")
+            }
+        }
+        val session = service.start(preAuthorizedRequest())
+        failRead = true
+        val unread = assertIs<WalletIssuanceOutcome.Failed>(service.continuePreAuthorized(session.id))
+        assertEquals(WalletIssuanceErrorCode.STORAGE, unread.error.code)
+        assertTrue(unread.error.canRetryOffer)
+
+        failRead = false
+        val unrestored = assertIs<WalletIssuanceOutcome.Failed>(service.continuePreAuthorized(
+            session.id, transactionCode = null,
+            prepareCredentials = { _, _ -> throw IllegalArgumentException("Invalid selection") },
+            onCredentialsAccepted = {},
+        ))
+        assertEquals(WalletIssuanceErrorCode.STORAGE, unrestored.error.code)
+        assertFalse(unrestored.error.canRetryOffer)
+        val next = assertIs<WalletIssuanceOutcome.Failed>(service.continuePreAuthorized(session.id))
+        assertEquals(WalletIssuanceErrorCode.INVALID_SESSION, next.error.code)
+    }
+
+    @Test
+    fun rejectedTransactionCodeDoesNotConsumeTheSession() = runTest {
+        var tokenCalls = 0
+        val service = service { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                TOKEN_ENDPOINT -> {
+                    tokenCalls += 1
+                    if (request.bodyText().contains("tx_code=wrong")) {
+                        jsonResponse("""{"error":"invalid_grant"}""", HttpStatusCode.BadRequest)
+                    } else {
+                        assertTrue(request.bodyText().contains("tx_code=correct"))
+                        jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                    }
+                }
+                CREDENTIAL_ENDPOINT -> jsonResponse(
+                    """{"transaction_id":"transaction-1","interval":5}""",
+                    HttpStatusCode.Accepted,
+                )
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val request = WalletIssuanceSessionRequest(
+            offerJson = buildJsonObject {
+                put("credential_issuer", ISSUER)
+                put("credential_configuration_ids", Json.parseToJsonElement("""["test-credential"]"""))
+                put(
+                    "grants",
+                    Json.parseToJsonElement(
+                        """{"urn:ietf:params:oauth:grant-type:pre-authorized_code":{"pre-authorized_code":"pre-code","tx_code":{"input_mode":"text","length":7}}}"""
+                    ),
+                )
+            },
+            clientId = "wallet-client",
+            redirectUri = Url(REDIRECT_URI),
+        )
+
+        val session = service.start(request)
+        val missing = assertIs<WalletIssuanceOutcome.Failed>(service.continuePreAuthorized(session.id))
+        assertEquals(WalletIssuanceErrorCode.INVALID_INPUT, missing.error.code)
+        assertTrue(missing.error.canRetryOffer)
+        assertEquals(0, tokenCalls)
+        val rejected = assertIs<WalletIssuanceOutcome.Failed>(
+            service.continuePreAuthorized(session.id, "wrong")
+        )
+        assertEquals(WalletIssuanceErrorCode.ISSUER_RESPONSE, rejected.error.code)
+        assertTrue(rejected.error.canRetryOffer)
+        assertIs<WalletIssuanceOutcome.Deferred>(
+            service.continuePreAuthorized(session.id, "correct")
+        )
+        assertEquals(2, tokenCalls)
+    }
+
+    @Test
+    fun advertisedParIsUsedForAuthorizationRequest() = runTest {
+        var parCalls = 0
+        val service = service { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(
+                    """
+                    {
+                      "issuer":"$ISSUER",
+                      "authorization_endpoint":"$AUTHORIZATION_ENDPOINT",
+                      "token_endpoint":"$TOKEN_ENDPOINT",
+                      "pushed_authorization_request_endpoint":"$PAR_ENDPOINT",
+                      "require_pushed_authorization_requests":true,
+                      "authorization_details_types_supported":["openid_credential"],"response_types_supported":["code"],
+                      "grant_types_supported":["authorization_code"],
+                      "dpop_signing_alg_values_supported":["ES256"]
+                    }
+                    """.trimIndent()
+                )
+                PAR_ENDPOINT -> {
+                    parCalls += 1
+                    assertTrue(request.bodyText().contains("code_challenge="))
+                    assertTrue(request.bodyText().contains("dpop_jkt="))
+                    jsonResponse("""{"request_uri":"urn:example:par:1","expires_in":60}""", HttpStatusCode.Created)
+                }
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+
+        val session = service.start(authRequest())
+        assertEquals(0, parCalls)
+        val authorization = service.beginAuthorization(session.id)
+
+        assertEquals(1, parCalls)
+        assertTrue(authorization.pushedAuthorizationRequestUsed)
+        assertEquals("urn:example:par:1", Url(authorization.url).parameters["request_uri"])
+        assertNotNull(authorization.requestUriExpiresAtEpochMilliseconds)
+    }
+
+    @Test
+    fun transientParFailuresRestoreSessionForRetry() = runTest {
+        val responses = ArrayDeque(
+            listOf(
+                HttpStatusCode.TooManyRequests,
+                HttpStatusCode.ServiceUnavailable,
+                HttpStatusCode.Created,
+            )
+        )
+        var parCalls = 0
+
+        val service = service { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA ->
+                    jsonResponse(issuerMetadata(proofRequired = false))
+
+                AS_METADATA ->
+                    jsonResponse(
+                        """
+                        {
+                          "issuer":"$ISSUER",
+                          "authorization_endpoint":"$AUTHORIZATION_ENDPOINT",
+                          "token_endpoint":"$TOKEN_ENDPOINT",
+                          "pushed_authorization_request_endpoint":"$PAR_ENDPOINT",
+                          "authorization_details_types_supported":["openid_credential"],"response_types_supported":["code"]
+                        }
+                        """.trimIndent()
+                    )
+
+                PAR_ENDPOINT -> {
+                    parCalls += 1
+                    when (val status = responses.removeFirst()) {
+                        HttpStatusCode.Created ->
+                            jsonResponse(
+                                """{"request_uri":"urn:example:par:retry","expires_in":60}""",
+                                status,
+                            )
+
+                        else ->
+                            jsonResponse("""{"error":"temporarily_unavailable"}""", status)
+                    }
+                }
+
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+
+        val session = service.start(authRequest())
+
+        assertFailsWith<Exception> {
+            service.beginAuthorization(session.id)
+        }
+        assertFailsWith<Exception> {
+            service.beginAuthorization(session.id)
+        }
+
+        val authorization = service.beginAuthorization(session.id)
+
+        assertTrue(authorization.pushedAuthorizationRequestUsed)
+        assertEquals(3, parCalls)
+    }
+
+    @Test
+    fun parRequiresCreatedResponseAndPositiveExpiry() = runTest {
+        var parBody = """{"request_uri":"urn:example:par:invalid-status","expires_in":60}"""
+        var parStatus = HttpStatusCode.OK
+        val service = service { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                AS_METADATA -> jsonResponse(
+                    """{"issuer":"$ISSUER","authorization_endpoint":"$AUTHORIZATION_ENDPOINT","token_endpoint":"$TOKEN_ENDPOINT","pushed_authorization_request_endpoint":"$PAR_ENDPOINT","authorization_details_types_supported":["openid_credential"],"response_types_supported":["code"]}"""
+                )
+                PAR_ENDPOINT -> jsonResponse(parBody, parStatus)
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        val session = service.start(authRequest())
+        assertFailsWith<Exception> { service.beginAuthorization(session.id) }
+        assertFailsWith<IllegalStateException> { service.beginAuthorization(session.id) }
+
+        parBody = """{"request_uri":"urn:example:par:invalid-expiry","expires_in":0}"""
+        parStatus = HttpStatusCode.Created
+        val second = service.start(authRequest())
+        assertFailsWith<Exception> { service.beginAuthorization(second.id) }
+        assertFailsWith<IllegalStateException> { service.beginAuthorization(second.id) }
+
+        parBody = """{"request_uri":"""
+        val third = service.start(authRequest())
+        assertFailsWith<Exception> { service.beginAuthorization(third.id) }
+        assertFailsWith<IllegalStateException> { service.beginAuthorization(third.id) }
+    }
+
+    @Test
+    fun authorizationPersistenceFailureAfterCallbackTransitionRollsBackSession() = runTest {
+        val records = FailingAuthorizationStateStore()
+        val service = WalletIssuanceSessionService(
+            wallet = Wallet("authorization-rollback", staticKey = JWKKey.generate(KeyType.secp256r1)),
+            sessionStore = records,
+            httpClient = client { request ->
+                when (request.url.toString()) {
+                    ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                    AS_METADATA -> jsonResponse(authorizationServerMetadata())
+                    else -> respondError(HttpStatusCode.NotFound)
+                }
+            },
+        )
+
+        val session = service.start(authRequest())
+        assertFailsWith<AuthorizationStatePersistenceFailure> {
+            service.beginAuthorization(session.id)
+        }
+
+        assertTrue(records.records.values.single().payload.contains("\"state\":\"AWAITING_ACCEPTANCE\""))
+        assertNotNull(service.beginAuthorization(session.id))
+    }
+
+    @Test
+    fun expiredReviewSessionIsRemovedBeforeAcceptance() = runTest {
+        var current = Clock.System.now()
+        val records = RecordingSessionStore()
+        val service = WalletIssuanceSessionService(
+            wallet = Wallet("expiry", staticKey = JWKKey.generate(KeyType.secp256r1)),
+            sessionStore = records,
+            httpClient = client { request ->
+                when (request.url.toString()) {
+                    ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                    AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = false))
+                    else -> respondError(HttpStatusCode.NotFound)
+                }
+            },
+            sessionPolicy = WalletIssuanceSessionPolicy(reviewTtl = 1.seconds, authorizationCallbackTtl = 1.seconds),
+            now = { current },
+        )
+        val session = service.start(preAuthorizedRequest())
+        current += 2.seconds
+
+        val outcome = service.continuePreAuthorized(session.id)
+        assertEquals(
+            WalletIssuanceErrorCode.INVALID_SESSION,
+            assertIs<WalletIssuanceOutcome.Failed>(outcome).error.code,
+        )
+        assertTrue(records.records.isEmpty())
+    }
+
+    @Test
+    fun expiredAuthorizationCallbackIsRejectedBeforeTokenExchange() = runTest {
+        var current = Clock.System.now()
+        var tokenCalls = 0
+        val records = RecordingSessionStore()
+        val service = WalletIssuanceSessionService(
+            wallet = Wallet("callback-expiry", staticKey = JWKKey.generate(KeyType.secp256r1)),
+            sessionStore = records,
+            httpClient = client { request ->
+                when (request.url.toString()) {
+                    ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = false))
+                    AS_METADATA -> jsonResponse(authorizationServerMetadata())
+                    TOKEN_ENDPOINT -> {
+                        tokenCalls += 1
+                        jsonResponse("""{"access_token":"access","token_type":"Bearer"}""")
+                    }
+                    else -> respondError(HttpStatusCode.NotFound)
+                }
+            },
+            sessionPolicy = WalletIssuanceSessionPolicy(
+                reviewTtl = 1.seconds,
+                authorizationCallbackTtl = 1.seconds,
+            ),
+            now = { current },
+        )
+
+        val session = service.start(authRequest())
+        val authorization = service.beginAuthorization(session.id)
+        current += 2.seconds
+
+        val outcome = service.continueAuthorization(
+            WalletIssuanceAuthorizationCallback(session.id, callback(authorization, "expired-code")),
+        )
+
+        assertEquals(
+            WalletIssuanceErrorCode.INVALID_SESSION,
+            assertIs<WalletIssuanceOutcome.Failed>(outcome).error.code,
+        )
+        assertEquals(0, tokenCalls)
+        assertTrue(records.records.isEmpty())
+    }
+
+    @Test
+    fun rejectsMismatchedIssuerMetadata() = runTest {
+        val mismatched = service { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(
+                    issuerMetadata(proofRequired = false).replace(
+                        "\"credential_issuer\":\"$ISSUER\"",
+                        "\"credential_issuer\":\"https://other-issuer.example\"",
+                    )
+                )
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+        assertFailsWith<IllegalArgumentException> { mismatched.start(preAuthorizedRequest()) }
+    }
+
+    private suspend fun service(
+        attestationAssembler: ClientAttestationAssembler? = null,
+        sessionStore: WalletIssuanceSessionStore? = null,
+        onEvent: suspend (WalletSessionEvent) -> Unit = {},
+        handler: suspend MockRequestHandleScope.(HttpRequestData) -> HttpResponseData,
+    ): WalletIssuanceSessionService {
+        val key = JWKKey.generate(KeyType.secp256r1)
+        return WalletIssuanceSessionService(
+            wallet = Wallet("test", staticKey = key),
+            attestationAssembler = attestationAssembler,
+            onEvent = onEvent,
+            sessionStore = sessionStore,
+            httpClient = client(handler),
+        )
+    }
+
+    private fun client(
+        handler: suspend MockRequestHandleScope.(HttpRequestData) -> HttpResponseData,
+    ) = HttpClient(MockEngine) {
+        engine { addHandler(handler) }
+        install(ContentNegotiation) { json(json) }
+    }
+
+    private fun MockRequestHandleScope.jsonResponse(
+        content: String,
+        status: HttpStatusCode = HttpStatusCode.OK,
+    ) = respond(
+        content = content,
+        status = status,
+        headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()),
+    )
+
+    @Test fun approvingSigningResumesOnlyTheRemainingAcceptedTarget() = runTest {
+        val keys = InMemoryKeyStore()
+        val attempt = dismissSigning(targets = listOf("first", "second"), keys = keys, firstHolderKeyId = "completed")
+        assertTrue(keys.removeKey("completed"))
+        val original = attempt.failure.storedCredentialIds.single()
+        assertTrue(attempt.failure.signingApprovalRequired)
+        assertFalse(attempt.failure.error.canRetryOffer)
+        val replay = assertIs<WalletIssuanceOutcome.Failed>(attempt.open().continuePreAuthorized(attempt.id))
+        assertEquals(WalletIssuanceErrorCode.INVALID_SESSION, replay.error.code)
+        assertEquals(1, attempt.requests)
+        val receipt = assertIs<WalletIssuanceOutcome.Stored>(attempt.open().retrySigning(attempt.id))
+        assertEquals(original, receipt.credentialIds.first())
+        assertEquals(2, receipt.credentialIds.distinct().size)
+        assertEquals(receipt.credentialIds, attempt.credentials.credentials.map { it.id })
+        assertIs<WalletIssuanceOutcome.Failed>(attempt.open().retrySigning(attempt.id))
+        assertEquals(2, attempt.requests)
+    }
+
+    @Test fun aReadFailureBeforeClaimingApprovalLeavesSigningAvailableBySessionId() = runTest {
+        val attempt = dismissSigning()
+        val recordsBeforeRetry = attempt.records.records.toMap()
+        // A reopened service reads the record and then confirms it still owns the same snapshot.
+        for (readsBeforeFailure in 0..1) {
+            attempt.records.readsBeforeFailure = readsBeforeFailure
+            val blocked = assertIs<WalletIssuanceOutcome.Failed>(attempt.open().retrySigning(attempt.id))
+            assertEquals(WalletIssuanceErrorCode.STORAGE, blocked.error.code)
+            assertTrue(blocked.signingApprovalRequired)
+            assertFalse(blocked.error.canRetryOffer)
+            assertNull(blocked.failure)
+            assertEquals(recordsBeforeRetry, attempt.records.records)
+            assertEquals(0, attempt.requests)
+        }
+        val stored = assertIs<WalletIssuanceOutcome.Stored>(attempt.open().retrySigning(attempt.id))
+        assertEquals(stored.credentialIds.single(), attempt.credentials.credentials.single().id)
+        assertEquals(1, attempt.requests)
+    }
+
+    @Test fun onlyOneWalletCanApproveSigningAfterBrowserAuthorization() = runTest {
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val attempt = dismissSigning(browser = true) { started.complete(Unit); release.await() }
+        val wallet = attempt.open()
+        val owner = async { wallet.retrySigning(attempt.id) }
+        started.await()
+        try {
+            assertTrue(attempt.records.records.values.none { "retained" in it.payload })
+            attempt.advance(601)
+            val duplicate = assertIs<WalletIssuanceOutcome.Failed>(wallet.retrySigning(attempt.id))
+            assertEquals(WalletIssuanceErrorCode.INVALID_SESSION, duplicate.error.code)
+            val competing = assertIs<WalletIssuanceOutcome.Failed>(attempt.open().retrySigning(attempt.id))
+            assertEquals(WalletIssuanceErrorCode.REMOTE_OUTCOME_UNCERTAIN, competing.error.code)
+        } finally {
+            release.complete(Unit)
+        }
+        assertIs<WalletIssuanceOutcome.Stored>(owner.await())
+        assertEquals(1, attempt.requests)
+    }
+
+    @Test fun losingTheCredentialResponseAfterApprovalDoesNotReplayTheRequest() = runTest {
+        val attempt = dismissSigning { throw IOException("Credential response lost") }
+        val failed = assertIs<WalletIssuanceOutcome.Failed>(attempt.open().retrySigning(attempt.id))
+        assertEquals(CredentialIssuanceStage.REQUEST, failed.failure?.stage)
+        assertFalse(failed.signingApprovalRequired)
+        assertFalse(failed.error.canRetryOffer)
+        assertIs<WalletIssuanceOutcome.Failed>(attempt.open().retrySigning(attempt.id))
+        assertEquals(1, attempt.requests)
+        assertEquals(1, attempt.exchanges)
+        assertTrue(attempt.credentials.credentials.isEmpty())
+    }
+
+    @Test fun decliningTwiceOrAfterTheReviewDeadlinePreservesEarlierDeferredDelivery() = runTest {
+        for (late in listOf(false, true)) {
+            val attempt = dismissSigning(listOf("first", "second"), first = FirstResponse.Defer)
+            val handle = attempt.failure.deferredCredentials.single().id
+            if (late) attempt.advance(601)
+            repeat(2) { assertIs<WalletIssuanceOutcome.Cancelled>(attempt.open().declineSigning(attempt.id)) }
+            assertIs<WalletIssuanceOutcome.Failed>(attempt.open().retrySigning(attempt.id))
+            assertEquals(listOf(handle), attempt.open().listDeferredCredentials().map { it.id })
+            assertEquals(1, attempt.requests)
+        }
+    }
+
+    @Test fun exchangingTheTokenJustBeforeTheDeadlineDoesNotExtendSigning() = runTest {
+        for (browser in listOf(false, true)) {
+            val attempt = dismissSigning(browser = browser, secondsBeforeExchange = 599)
+            attempt.advance(1)
+            val expired = assertIs<WalletIssuanceOutcome.Failed>(attempt.open().retrySigning(attempt.id))
+            assertEquals(WalletIssuanceErrorCode.INVALID_SESSION, expired.error.code)
+            assertFalse(expired.signingApprovalRequired)
+            assertEquals(1, attempt.exchanges)
+            assertEquals(0, attempt.requests)
+        }
+    }
+
+    @Test fun issuerTokenExpiryEndsSigningEvenWhileTheReviewWouldStillBeValid() = runTest {
+        val attempt = dismissSigning(tokenSeconds = 30)
+        attempt.advance(31)
+        val failure = assertIs<WalletIssuanceOutcome.Failed>(attempt.open().retrySigning(attempt.id))
+        assertEquals(WalletIssuanceErrorCode.INVALID_SESSION, failure.error.code)
+        assertEquals(0, attempt.requests)
+    }
+
+    @Test fun aDeliveryCollectedWhileAwaitingApprovalIsAbsentFromTheRetryReceipt() = runTest {
+        val attempt = dismissSigning(listOf("first", "second"), first = FirstResponse.Defer)
+        attempt.advance(11)
+        val delivered = assertIs<WalletIssuanceOutcome.Stored>(
+            attempt.open().resumeDeferred(attempt.failure.deferredCredentials.single().id))
+        val approved = assertIs<WalletIssuanceOutcome.Stored>(attempt.open().retrySigning(attempt.id))
+        assertEquals(attempt.credentials.credentials.map { it.id }, delivered.credentialIds + approved.credentialIds)
+        assertEquals(2, attempt.requests)
+        assertEquals(1, attempt.polls)
+    }
+
+    @Test fun aDeferredReceiptReadFailureDoesNotDiscardDismissedSigning() = runTest {
+        val attempt = dismissSigning(listOf("first", "second"), first = FirstResponse.Defer, dismissals = 2)
+        val handle = attempt.failure.deferredCredentials.single().id
+        attempt.records.failNextReadOf = attempt.records.records.values.single {
+            it.kind == WalletIssuanceSessionRecordKind.DEFERRED_CREDENTIAL
+        }.id
+
+        val dismissed = assertIs<WalletIssuanceOutcome.Failed>(attempt.open().retrySigning(attempt.id))
+        assertNull(attempt.records.failNextReadOf)
+        assertEquals(WalletIssuanceErrorCode.CRYPTO, dismissed.error.code)
+        assertTrue(dismissed.signingApprovalRequired)
+        assertFalse(dismissed.error.canRetryOffer)
+        assertEquals("second", dismissed.failure?.target?.credentialConfigurationId)
+        assertEquals(listOf(handle), dismissed.deferredCredentials.map { it.id })
+        assertEquals(1, attempt.requests)
+
+        val receipt = assertIs<WalletIssuanceOutcome.Deferred>(attempt.open().retrySigning(attempt.id))
+        assertEquals(listOf(handle), receipt.credentials.map { it.id })
+        assertEquals(attempt.credentials.credentials.single().id, receipt.storedCredentialIds.single())
+        assertEquals(2, attempt.requests)
+    }
+
+    @Test fun anUnreadableEarlierDeliveryIsReportedAfterTheRemainingCredentialIsStored() = runTest {
+        val attempt = dismissSigning(listOf("first", "second"), first = FirstResponse.Defer)
+        val handle = attempt.failure.deferredCredentials.single().id
+        attempt.records.failNextReadOf = attempt.records.records.values.single {
+            it.kind == WalletIssuanceSessionRecordKind.DEFERRED_CREDENTIAL
+        }.id
+
+        val receipt = assertIs<WalletIssuanceOutcome.Failed>(attempt.open().retrySigning(attempt.id))
+        assertEquals(WalletIssuanceErrorCode.STORAGE, receipt.error.code)
+        assertFalse(receipt.signingApprovalRequired)
+        assertFalse(receipt.error.canRetryOffer)
+        assertEquals(attempt.credentials.credentials.single().id, receipt.storedCredentialIds.single())
+        assertEquals(WalletIssuanceContinuation(handle), receipt.deferredCredentials.single())
+        assertEquals(listOf(handle), attempt.open().listIssuanceContinuations().map { it.id })
+        assertIs<WalletIssuanceOutcome.Failed>(attempt.open().retrySigning(attempt.id))
+        attempt.advance(11)
+        val collected = assertIs<WalletIssuanceOutcome.Stored>(attempt.open().resumeDeferred(handle))
+        assertEquals(receipt.storedCredentialIds + collected.credentialIds, attempt.credentials.credentials.map { it.id })
+        assertEquals(1, attempt.exchanges)
+        assertEquals(2, attempt.requests)
+        assertEquals(1, attempt.polls)
+    }
+
+    @Test fun aDismissedFreshProofAfterAnExplicitNonceRejectionCanBeApproved() = runTest {
+        val attempt = dismissSigning(first = FirstResponse.RejectNonce)
+        assertEquals(2, attempt.nonces)
+        assertEquals(1, attempt.requests)
+        assertIs<WalletIssuanceOutcome.Stored>(attempt.open().retrySigning(attempt.id))
+        assertEquals(2, attempt.requests)
+    }
+
+    @Test fun aMissingHolderKeyOnlyAffectsItsOwnSigningSession() = runTest {
+        val keys = InMemoryKeyStore()
+        val records = RecordingSessionStore()
+        val removed = dismissSigning(keys = keys, records = records, keyId = "removed")
+        val valid = dismissSigning(keys = keys, records = records, keyId = "valid")
+        assertTrue(keys.removeKey("removed"))
+        val unavailable = assertIs<WalletIssuanceOutcome.Failed>(valid.open().retrySigning(removed.id))
+        assertEquals(WalletIssuanceErrorCode.CRYPTO, unavailable.error.code)
+        assertFalse(unavailable.signingApprovalRequired)
+        assertIs<WalletIssuanceOutcome.Cancelled>(valid.open().declineSigning(removed.id))
+        assertIs<WalletIssuanceOutcome.Stored>(valid.open().retrySigning(valid.id))
+        assertEquals(1, valid.requests)
+    }
+
+    private enum class FirstResponse { Store, Defer, RejectNonce }
+
+    private class SigningAttempt(val records: RecordingSessionStore) {
+        val credentials = RecordingCredentialStore()
+        var now = Clock.System.now()
+        var exchanges = 0
+        var requests = 0
+        var polls = 0
+        var nonces = 0
+        lateinit var open: () -> WalletIssuanceSessionService
+        lateinit var failure: WalletIssuanceOutcome.Failed
+        val id get() = failure.sessionId
+        fun advance(seconds: Long) { now += seconds.seconds }
+    }
+
+    private suspend fun dismissSigning(
+        targets: List<String> = listOf("test-credential"),
+        first: FirstResponse = FirstResponse.Store,
+        browser: Boolean = false,
+        tokenSeconds: Int = 1200,
+        secondsBeforeExchange: Long = 0,
+        keys: InMemoryKeyStore = InMemoryKeyStore(),
+        records: RecordingSessionStore = RecordingSessionStore(),
+        keyId: String = "holder",
+        dismissals: Int = 1,
+        firstHolderKeyId: String? = null,
+        beforeResponse: suspend () -> Unit = {},
+    ): SigningAttempt {
+        val attempt = SigningAttempt(records)
+        val holder = crypto2SigningKey(keyId)
+        val dismissAt = when {
+            first == FirstResponse.RejectNonce -> 2
+            firstHolderKeyId != null -> 1
+            else -> targets.size
+        }
+        var prompts = 0
+        keys.addCrypto2Key(object : Crypto2Key by holder {
+            override val capabilities = holder.capabilities.copy(signer = Signer { data, algorithm ->
+                if (++prompts in dismissAt until (dismissAt + dismissals))
+                    throw KeyUseAuthorizationException(KeyUseAuthorizationFailure.AuthorizationNotCompleted, "Signing dismissed")
+                requireNotNull(holder.capabilities.signer).sign(data, algorithm)
+            })
+        })
+        DidService.minimalInit()
+        val did = Crypto2DidService.registerByKey("key", holder).did
+        val issuerKey = JWKKey.generate(KeyType.secp256r1)
+        val issued = issuedCredentialBody(signedTestCredential(issuerKey, did))
+        val firstDid = firstHolderKeyId?.let {
+            val firstHolder = crypto2SigningKey(it)
+            keys.addCrypto2Key(firstHolder)
+            Crypto2DidService.registerByKey("key", firstHolder).did
+        }
+        val firstIssued = firstDid?.let { issuedCredentialBody(signedTestCredential(issuerKey, it)) } ?: issued
+        val http = client { request ->
+            when (request.url.toString()) {
+                ISSUER_METADATA -> jsonResponse(issuerMetadata(proofRequired = true, nonceEndpoint = first == FirstResponse.RejectNonce, configurationIds = targets))
+                AS_METADATA -> jsonResponse(authorizationServerMetadata(authorizationCode = browser))
+                TOKEN_ENDPOINT -> {
+                    check(++attempt.exchanges == 1) { "Single-use grant was redeemed twice" }
+                    jsonResponse("""{"access_token":"retained","token_type":"Bearer","expires_in":$tokenSeconds,"refresh_token":"unused-refresh"}""")
+                }
+                NONCE_ENDPOINT -> jsonResponse("""{"c_nonce":"nonce-${++attempt.nonces}"}""")
+                CREDENTIAL_ENDPOINT -> {
+                    attempt.requests++
+                    beforeResponse()
+                    when (if (attempt.requests == 1) first else FirstResponse.Store) {
+                        FirstResponse.Store -> jsonResponse(if (attempt.requests == 1) firstIssued else issued)
+                        FirstResponse.Defer -> jsonResponse("""{"transaction_id":"first-pending","interval":10}""", HttpStatusCode.Accepted)
+                        FirstResponse.RejectNonce -> jsonResponse("""{"error":"invalid_nonce"}""", HttpStatusCode.BadRequest)
+                    }
+                }
+                DEFERRED_ENDPOINT -> { attempt.polls++; jsonResponse(issued) }
+                else -> error("Unexpected issuance request")
+            }
+        }
+        attempt.open = { WalletIssuanceSessionService(Wallet("signing-recovery", keyStores = listOf(keys),
+            credentialStores = listOf(attempt.credentials)), sessionStore = records, httpClient = http, now = { attempt.now }) }
+        val wallet = attempt.open()
+        val session = wallet.start((if (browser) authRequest() else preAuthorizedRequest(targets)).copy(keyId = keyId, did = did))
+        val authorization = if (browser) wallet.beginAuthorization(session.id) else null
+        attempt.advance(secondsBeforeExchange)
+        val outcome = if (authorization != null) {
+            wallet.continueAuthorization(WalletIssuanceAuthorizationCallback(session.id, callback(authorization, "once")))
+        } else {
+            val selections = firstHolderKeyId?.let { id ->
+                listOf(WalletCredentialSelection(targets.first(), holderBindings = listOf(CredentialHolderBinding(id, firstDid)))) +
+                    targets.drop(1).map { WalletCredentialSelection(it) }
+            }
+            wallet.continuePreAuthorized(session.id, credentials = selections)
+        }
+        attempt.failure = assertIs<WalletIssuanceOutcome.Failed>(outcome)
+        assertTrue(attempt.failure.signingApprovalRequired)
+        assertEquals(1, attempt.exchanges)
+        assertTrue(records.records.values.none { "unused-refresh" in it.payload })
+        return attempt
+    }
+
+    private fun authRequest() = WalletIssuanceSessionRequest(
+        offerJson = buildJsonObject {
+            put("credential_issuer", ISSUER)
+            put("credential_configuration_ids", Json.parseToJsonElement("""["test-credential"]"""))
+            put("grants", Json.parseToJsonElement("""{"authorization_code":{"issuer_state":"issuer-state"}}"""))
+        },
+        clientId = "wallet-client",
+        redirectUri = Url(REDIRECT_URI),
+    )
+
+    private fun preAuthorizedRequest(
+        configurationIds: List<String> = listOf("test-credential"),
+    ) = WalletIssuanceSessionRequest(
+        offerJson = buildJsonObject {
+            put("credential_issuer", ISSUER)
+            put("credential_configuration_ids", buildJsonArray {
+                configurationIds.forEach { add(Json.parseToJsonElement(Json.encodeToString(it))) }
+            })
+            put(
+                "grants",
+                Json.parseToJsonElement(
+                    """{"urn:ietf:params:oauth:grant-type:pre-authorized_code":{"pre-authorized_code":"pre-code"}}"""
+                ),
+            )
+        },
+        clientId = "wallet-client",
+        redirectUri = Url(REDIRECT_URI),
+    )
+
+    private fun requestWithIssuer(issuer: String): WalletIssuanceSessionRequest =
+        preAuthorizedRequest().copy(
+            offerJson = Json.parseToJsonElement(
+                preAuthorizedRequest().offerJson.toString().replace(ISSUER, issuer)
+            ).jsonObject,
+        )
+
+    private fun callback(authorization: WalletIssuanceAuthorization, code: String) =
+        "$REDIRECT_URI?code=$code&state=${authorization.state}"
+
+    private suspend fun signedTestCredential(key: JWKKey, subject: String = "did:key:holder"): String = key.signJws(
+        """{"iss":"https://issuer.example","sub":"$subject","vc":{"@context":["https://www.w3.org/2018/credentials/v1"],"type":["VerifiableCredential","TestCredential"],"credentialSubject":{"id":"$subject","given_name":"Ada"}}}"""
+            .encodeToByteArray()
+    )
+
+    private fun issuedCredentialBody(credential: String): String = buildJsonObject {
+        put("notification_id", "notification-id")
+        put("credentials", Json.parseToJsonElement("""[{"credential":${Json.encodeToString(credential)}}]"""))
+    }.toString()
+
+    private fun issuerMetadataWithNotification(): String =
+        issuerMetadata(proofRequired = false).replace(
+            "\"deferred_credential_endpoint\":\"$DEFERRED_ENDPOINT\",",
+            "\"notification_endpoint\":\"$NOTIFICATION_ENDPOINT\",\"deferred_credential_endpoint\":\"$DEFERRED_ENDPOINT\",",
+        )
+
+    private fun issuerMetadata(
+        proofRequired: Boolean,
+        nonceEndpoint: Boolean = true,
+        configurationIds: List<String> = listOf("test-credential"),
+        proofAlgorithms: List<String> = listOf("ES256"),
+    ): String {
+        val proofAlgorithmsJson = proofAlgorithms.joinToString(",") { "\"$it\"" }
+        val configurations = configurationIds.joinToString(",") { id ->
+            """
+            "$id":{
+              "format":"jwt_vc_json",
+              "credential_definition":{"type":["VerifiableCredential","TestCredential"]}
+              ${if (proofRequired) ",\"cryptographic_binding_methods_supported\":[\"jwk\"],\"proof_types_supported\":{\"jwt\":{\"proof_signing_alg_values_supported\":[$proofAlgorithmsJson]}}" else ""}
+            }
+            """.trimIndent()
+        }
+        return """
+        {
+          "credential_issuer":"$ISSUER",
+          "credential_endpoint":"$CREDENTIAL_ENDPOINT",
+          ${if (nonceEndpoint) "\"nonce_endpoint\":\"$NONCE_ENDPOINT\"," else ""}
+          "deferred_credential_endpoint":"$DEFERRED_ENDPOINT",
+          "credential_configurations_supported":{
+            $configurations
+          }
+        }
+        """.trimIndent()
+    }
+
+    private fun issuerMetadataWithCredentialDisplay(): String = """
+        {
+          "credential_issuer":"$ISSUER",
+          "credential_endpoint":"$CREDENTIAL_ENDPOINT",
+          "display":[{"name":"Example Issuer","locale":"en"}],
+          "credential_configurations_supported":{
+            "test-credential":{
+              "format":"jwt_vc_json",
+              "credential_definition":{"type":["VerifiableCredential","TestCredential"]},
+              "credential_metadata":{
+                "display":[{
+                  "name":"Personal ID",
+                  "locale":"en",
+                  "logo":{"uri":"https://issuer.example/pid.png","alt_text":"PID logo"},
+                  "description":"Government identity",
+                  "background_color":"#12107c",
+                  "background_image":{"uri":"https://issuer.example/pid-bg.png"},
+                  "text_color":"#FFFFFF"
+                }]
+              }
+            }
+          }
+        }
+    """.trimIndent()
+
+    private fun attestedAuthorizationServerMetadata() = """
+        {
+          "issuer":"$ISSUER",
+          "authorization_endpoint":"$AUTHORIZATION_ENDPOINT",
+          "token_endpoint":"$TOKEN_ENDPOINT",
+          "response_types_supported":["code"],
+          "authorization_details_types_supported":["openid_credential"],
+          "pushed_authorization_request_endpoint":"$PAR_ENDPOINT",
+          "challenge_endpoint":"$CHALLENGE_ENDPOINT",
+          "token_endpoint_auth_methods_supported":["attest_jwt_client_auth"],
+          "client_attestation_signing_alg_values_supported":["ES256"],
+          "client_attestation_pop_signing_alg_values_supported":["ES256"]
+        }
+    """.trimIndent()
+
+    private fun authorizationServerMetadata(
+        dpop: Boolean = false,
+        authorizationCode: Boolean = true,
+        responseIssuer: Boolean = false,
+        advertiseSelectedGrant: Boolean = true,
+        dpopAlgorithms: List<String>? = null,
+        anonymousPreAuthorized: Boolean = false,
+    ) = """
+        {
+          "issuer":"$ISSUER",
+          ${if (authorizationCode || !advertiseSelectedGrant) "\"authorization_endpoint\":\"$AUTHORIZATION_ENDPOINT\"," else ""}
+          "token_endpoint":"$TOKEN_ENDPOINT",
+          "authorization_details_types_supported":["openid_credential"],
+          "response_types_supported":["code"],
+          "grant_types_supported":["${if (authorizationCode || !advertiseSelectedGrant) "authorization_code" else "urn:ietf:params:oauth:grant-type:pre-authorized_code"}"]
+          ${if (dpop) ",\"dpop_signing_alg_values_supported\":[${(dpopAlgorithms ?: listOf("ES256")).joinToString(",") { "\"$it\"" }}]" else ""}
+          ${if (responseIssuer) ",\"authorization_response_iss_parameter_supported\":true" else ""}
+          ${if (anonymousPreAuthorized) ",\"pre-authorized_grant_anonymous_access_supported\":true" else ""}
+        }
+    """.trimIndent()
+
+    private fun HttpRequestData.bodyText(): String =
+        (body as OutgoingContent.ByteArrayContent).bytes().decodeToString()
+
+    private suspend fun didDocument(did: String, keyId: String, key: JWKKey) = buildJsonObject {
+        put("id", did)
+        put("verificationMethod", buildJsonArray {
+            add(buildJsonObject {
+                put("id", keyId)
+                put("controller", did)
+                put("type", "JsonWebKey2020")
+                put("publicKeyJwk", Json.parseToJsonElement(key.getPublicKey().exportJWK()))
+            })
+        })
+    }
+
+    private fun jwtPart(jwt: String, index: Int) =
+        Json.parseToJsonElement(jwt.split('.')[index].decodeFromBase64Url().decodeToString()).jsonObject
+
+    private suspend fun crypto2SigningKey(id: String) =
+        CryptoRuntime(defaultSoftwareKeyProviders()).generateSoftwareKey(
+            GenerateSoftwareKeyRequest(
+                id = KeyId(id),
+                spec = KeySpec.Ec(EcCurve.P256),
+                usages = setOf(KeyUsage.SIGN, KeyUsage.VERIFY),
+            )
+        )
+
+    private suspend fun mdocCredential(holderKey: id.walt.crypto2.keys.Key): String {
+        val issuerKey = crypto2SigningKey("issuer-${holderKey.id.value}")
+        val certificate = X509CertificateUtil.createSelfSignedCertificate(
+            issuerKey,
+            SignatureAlgorithm.Ecdsa(DigestAlgorithm.SHA_256, EcdsaSignatureEncoding.DER),
+        ) {
+            subjectDn = "CN=Wallet issuance session test issuer"
+        }
+        val holderPublicJwk = holderKey.capabilities.publicKeyExporter!!.exportPublicKey() as EncodedKey.Jwk
+        val issuerSigned = MdocIssuer.issueUniversal(
+            issuerKey = issuerKey,
+            signatureAlgorithm = Cose.Algorithm.ES256,
+            issuerCertificate = listOf(CoseCertificate(certificate.encodedDer.toByteArray())),
+            holderKey = holderPublicJwk.toCoseKey(),
+            docType = MDOC_DOCTYPE,
+            data = MdocIssuer.MdocUniversalIssuanceData(
+                namespaces = mapOf(
+                    MDOC_NAMESPACE to JsonObject(
+                        mapOf("given_name" to kotlinx.serialization.json.JsonPrimitive("Ada"))
+                    )
+                )
+            ),
+        )
+        return coseCompliantCbor.encodeToByteArray(
+            Document.serializer(),
+            Document(docType = MDOC_DOCTYPE, issuerSigned = issuerSigned),
+        ).encodeToBase64Url()
+    }
+
+    private companion object {
+        const val ISSUER = "https://issuer.example"
+        const val ISSUER_METADATA = "$ISSUER/.well-known/openid-credential-issuer"
+        const val AS_METADATA = "$ISSUER/.well-known/oauth-authorization-server"
+        const val AUTHORIZATION_ENDPOINT = "$ISSUER/authorize"
+        const val TOKEN_ENDPOINT = "$ISSUER/token"
+        const val REDIRECTED_TOKEN_ENDPOINT = "$TOKEN_ENDPOINT/redirected"
+        const val CREDENTIAL_ENDPOINT = "$ISSUER/credential"
+        const val NONCE_ENDPOINT = "$ISSUER/nonce"
+        const val DEFERRED_ENDPOINT = "$ISSUER/deferred"
+        const val NOTIFICATION_ENDPOINT = "$ISSUER/notification"
+        const val PAR_ENDPOINT = "$ISSUER/par"
+        const val CHALLENGE_ENDPOINT = "$ISSUER/challenge"
+        const val REDIRECT_URI = "wallet.example:/callback"
+        const val MDOC_DOCTYPE = "org.iso.18013.5.1.mDL"
+        const val MDOC_NAMESPACE = "org.iso.18013.5.1"
+    }
+
+    @Suppress("DEPRECATION")
+    private class StaticAttestationProvider(
+        private val jwt: String =
+            "eyJhbGciOiJFUzI1NiJ9.e30.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    ) : WalletAttestationProvider {
+        var calls = 0
+            private set
+
+        override suspend fun getAttestationJwt(instanceKey: Key, clientId: String): String {
+            calls += 1
+            return jwt
+        }
+    }
+
+    private class RecordingCredentialStore : WalletCredentialStore {
+        val credentials = mutableListOf<StoredCredential>()
+
+        override suspend fun getCredential(id: String): StoredCredential? = credentials.find { it.id == id }
+        override suspend fun listCredentials(): Flow<StoredCredential> = flowOf(*credentials.toTypedArray())
+        override suspend fun addCredential(entry: StoredCredential) { credentials += entry }
+        override suspend fun removeCredential(id: String): Boolean = credentials.removeAll { it.id == id }
+    }
+
+    private class FailingThenRecordingCredentialStore : WalletCredentialStore {
+        val credentials = mutableListOf<StoredCredential>()
+        private var writes = 0
+
+        override suspend fun getCredential(id: String): StoredCredential? = credentials.find { it.id == id }
+        override suspend fun listCredentials(): Flow<StoredCredential> = flowOf(*credentials.toTypedArray())
+        override suspend fun addCredential(entry: StoredCredential) {
+            if (++writes == 1) error("credential write failed")
+            credentials += entry
+        }
+        override suspend fun removeCredential(id: String): Boolean = credentials.removeAll { it.id == id }
+    }
+
+    private class RecordingSessionStore : AtomicWalletIssuanceSessionStore {
+        val records = linkedMapOf<String, WalletIssuanceSessionRecord>()
+        var readsBeforeFailure: Int? = null
+        var failNextReadOf: String? = null
+
+        override suspend fun get(id: String): WalletIssuanceSessionRecord? {
+            if (id == failNextReadOf) {
+                failNextReadOf = null
+                throw IOException("Issuance session record temporarily unavailable")
+            }
+            readsBeforeFailure?.let { left ->
+                if (left == 0) {
+                    readsBeforeFailure = null
+                    throw IOException("Issuance session store temporarily unavailable")
+                }
+                readsBeforeFailure = left - 1
+            }
+            return records[id]
+        }
+        override suspend fun list(): List<WalletIssuanceSessionRecord> = records.values.toList()
+        override suspend fun put(record: WalletIssuanceSessionRecord) {
+            records[record.id] = record
+        }
+        override suspend fun compareAndSet(expected: WalletIssuanceSessionRecord, replacement: WalletIssuanceSessionRecord?): Boolean {
+            require(replacement == null || expected.id == replacement.id)
+            if (records[expected.id] != expected) return false
+            if (replacement == null) records.remove(expected.id) else records[expected.id] = replacement
+            return true
+        }
+        override suspend fun remove(id: String): Boolean = records.remove(id) != null
+    }
+
+    private class BlockingTransitionSessionStore : AtomicWalletIssuanceSessionStore {
+        val records = linkedMapOf<String, WalletIssuanceSessionRecord>()
+        val processingWriteStarted = CompletableDeferred<Unit>()
+
+        override suspend fun get(id: String): WalletIssuanceSessionRecord? = records[id]
+        override suspend fun list(): List<WalletIssuanceSessionRecord> = records.values.toList()
+        override suspend fun put(record: WalletIssuanceSessionRecord) {
+            records[record.id] = record
+        }
+        override suspend fun compareAndSet(expected: WalletIssuanceSessionRecord, replacement: WalletIssuanceSessionRecord?): Boolean {
+            require(replacement == null || expected.id == replacement.id)
+            if (records[expected.id] != expected) return false
+            if ("\"state\":\"PROCESSING\"" in replacement?.payload.orEmpty()) {
+                processingWriteStarted.complete(Unit)
+                kotlinx.coroutines.awaitCancellation()
+            }
+            if (replacement == null) records.remove(expected.id) else records[expected.id] = replacement
+            return true
+        }
+        override suspend fun remove(id: String): Boolean = records.remove(id) != null
+    }
+
+    private class FailingAuthorizationStateStore : AtomicWalletIssuanceSessionStore {
+        val records = linkedMapOf<String, WalletIssuanceSessionRecord>()
+        private var failAwaitingCallback = true
+
+        override suspend fun get(id: String): WalletIssuanceSessionRecord? = records[id]
+        override suspend fun list(): List<WalletIssuanceSessionRecord> = records.values.toList()
+        override suspend fun put(record: WalletIssuanceSessionRecord) {
+            records[record.id] = record
+        }
+        override suspend fun compareAndSet(expected: WalletIssuanceSessionRecord, replacement: WalletIssuanceSessionRecord?): Boolean {
+            require(replacement == null || expected.id == replacement.id)
+            if (records[expected.id] != expected) return false
+            if (failAwaitingCallback && "\"state\":\"AWAITING_CALLBACK\"" in replacement?.payload.orEmpty()) {
+                failAwaitingCallback = false
+                throw AuthorizationStatePersistenceFailure()
+            }
+            if (replacement == null) records.remove(expected.id) else records[expected.id] = replacement
+            return true
+        }
+        override suspend fun remove(id: String): Boolean = records.remove(id) != null
+    }
+
+    private class AuthorizationStatePersistenceFailure : Exception()
+}

@@ -1,0 +1,279 @@
+package id.walt.openid4vci.handlers.granttypes.refreshtoken
+
+import id.walt.openid4vci.clientauth.attestation.clientAuthenticationClaims
+import id.walt.openid4vci.DEFAULT_ACCESS_TOKEN_LIFETIME_SECONDS
+import id.walt.openid4vci.DefaultClient
+import id.walt.openid4vci.GrantType
+import id.walt.openid4vci.TokenType
+import id.walt.openid4vci.tokens.access.accessTokenType
+import id.walt.openid4vci.tokens.access.dpopAccessTokenClaims
+import id.walt.openid4vci.tokens.access.refreshTokenDpopBinding
+import id.walt.openid4vci.errors.OAuthError
+import id.walt.openid4vci.errors.OAuthErrorCodes
+import id.walt.openid4vci.handlers.endpoints.token.TokenEndpointHandler
+import id.walt.openid4vci.repository.authorization.DuplicateCodeException
+import id.walt.openid4vci.repository.refresh.DefaultRefreshTokenRecord
+import id.walt.openid4vci.repository.refresh.RefreshTokenRepository
+import id.walt.openid4vci.requests.token.AccessTokenRequest
+import id.walt.openid4vci.requests.token.sanitizeForStorage
+import id.walt.openid4vci.responses.token.AccessTokenResponse
+import id.walt.openid4vci.responses.token.TokenResponseOptions
+import id.walt.openid4vci.responses.token.InvalidTokenCredentialAuthorization
+import id.walt.openid4vci.responses.token.AccessTokenResponseResult
+import id.walt.openid4vci.tokens.access.AccessTokenIssuer
+import id.walt.openid4vci.tokens.jwt.defaultAccessTokenClaims
+import id.walt.openid4vci.tokens.refresh.RefreshTokenGenerationRequest
+import id.walt.openid4vci.tokens.refresh.RefreshTokenIssuer
+import id.walt.openid4vci.tokens.refresh.RefreshTokenVerifier
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
+
+class RefreshTokenTokenEndpoint(
+    private val refreshTokenRepository: RefreshTokenRepository,
+    private val accessTokenIssuer: AccessTokenIssuer,
+    private val refreshTokenIssuer: RefreshTokenIssuer,
+    private val refreshTokenVerifier: RefreshTokenVerifier,
+) : TokenEndpointHandler {
+
+    override fun canHandleTokenEndpointRequest(request: AccessTokenRequest): Boolean =
+        request.grantTypes.contains(GrantType.RefreshToken.value)
+
+    override suspend fun handleTokenEndpointRequest(request: AccessTokenRequest, options: TokenResponseOptions): AccessTokenResponseResult {
+        val unresolvedRequest = request.withSession(null)
+
+        if (!canHandleTokenEndpointRequest(request)) {
+            return AccessTokenResponseResult.Failure(
+                request = unresolvedRequest,
+                error = OAuthError(OAuthErrorCodes.UNSUPPORTED_GRANT_TYPE, "refresh_token grant not requested"),
+            )
+        }
+
+        val rawRefreshToken = request.requestForm["refresh_token"]?.firstOrNull()
+            ?: return AccessTokenResponseResult.Failure(
+                unresolvedRequest,
+                OAuthError(OAuthErrorCodes.INVALID_REQUEST, "Missing refresh_token"),
+            )
+        val clientId = request.client.id.takeIf { it.isNotBlank() }
+        val verifiedRefreshToken = try {
+            refreshTokenVerifier.verify(
+                token = rawRefreshToken,
+                expectedIssuer = request.issClaim,
+                expectedClientId = clientId,
+            )
+        } catch (_: IllegalArgumentException) {
+            return AccessTokenResponseResult.Failure(
+                unresolvedRequest,
+                OAuthError(OAuthErrorCodes.INVALID_GRANT, "Refresh token is invalid"),
+            )
+        }
+        val refreshTokenSignature = try {
+            refreshTokenIssuer.signature(rawRefreshToken)
+        } catch (_: IllegalArgumentException) {
+            return AccessTokenResponseResult.Failure(
+                unresolvedRequest,
+                OAuthError(OAuthErrorCodes.INVALID_GRANT, "Refresh token is invalid"),
+            )
+        }
+        val record = try {
+            refreshTokenRepository.get(refreshTokenSignature)
+        } catch (e: DuplicateCodeException) {
+            return AccessTokenResponseResult.Failure(
+                unresolvedRequest,
+                OAuthError(OAuthErrorCodes.SERVER_ERROR, e.message),
+            )
+        } catch (_: IllegalArgumentException) {
+            return AccessTokenResponseResult.Failure(
+                unresolvedRequest,
+                OAuthError(OAuthErrorCodes.INVALID_GRANT, "Refresh token is invalid"),
+            )
+        } ?: return AccessTokenResponseResult.Failure(
+            unresolvedRequest,
+            OAuthError(OAuthErrorCodes.INVALID_GRANT, "Refresh token is invalid"),
+        )
+
+        val resolvedRequest = unresolvedRequest.withSession(record.session.copy())
+
+        return try {
+            val session = requireNotNull(resolvedRequest.session)
+            if (!record.active || Clock.System.now() >= record.expiresAt) {
+                return AccessTokenResponseResult.Failure(
+                    resolvedRequest,
+                    OAuthError(OAuthErrorCodes.INVALID_GRANT, "Refresh token is invalid"),
+                )
+            }
+
+            val tokenClientId = verifiedRefreshToken.issuedFor?.takeIf { it.isNotBlank() }
+            if (record.clientId != null) {
+                if (tokenClientId != record.clientId) {
+                    return AccessTokenResponseResult.Failure(
+                        resolvedRequest,
+                        OAuthError(OAuthErrorCodes.INVALID_GRANT, "Client mismatch for refresh token"),
+                    )
+                }
+                if (clientId != null && clientId != record.clientId) {
+                    return AccessTokenResponseResult.Failure(
+                        resolvedRequest,
+                        OAuthError(OAuthErrorCodes.INVALID_GRANT, "Client mismatch for refresh token"),
+                    )
+                }
+            } else if (tokenClientId != null) {
+                return AccessTokenResponseResult.Failure(
+                    resolvedRequest,
+                    OAuthError(OAuthErrorCodes.INVALID_GRANT, "Client mismatch for refresh token"),
+                )
+            }
+
+            if (record.dpopJwkThumbprint != null) {
+                if (request.dpopJwkThumbprint == null) {
+                    return AccessTokenResponseResult.Failure(
+                        resolvedRequest, OAuthError(OAuthErrorCodes.INVALID_DPOP_PROOF, "DPoP proof is required for this refresh token"),
+                    )
+                }
+                if (request.dpopJwkThumbprint != record.dpopJwkThumbprint) {
+                    return AccessTokenResponseResult.Failure(
+                        resolvedRequest, OAuthError(OAuthErrorCodes.INVALID_GRANT, "DPoP key does not match refresh token"),
+                    )
+                }
+            }
+
+            val requestedScope = request.requestedScopes.ifEmpty { record.grantedScopes }
+            if (!record.grantedScopes.containsAll(requestedScope)) {
+                return AccessTokenResponseResult.Failure(
+                    resolvedRequest,
+                    OAuthError(OAuthErrorCodes.INVALID_SCOPE, "Requested scopes exceed the authorized scope"),
+                )
+            }
+
+            val subject = session.subject?.takeIf { it.isNotBlank() }
+                ?: return AccessTokenResponseResult.Failure(
+                    resolvedRequest,
+                    OAuthError(OAuthErrorCodes.INVALID_REQUEST, "subject is required in session"),
+                )
+
+            val grantedScopes = requestedScope.toSet()
+            val effectiveClientId = clientId ?: record.clientId ?: tokenClientId
+            val updatedClient = if (request.client.grantTypes.contains(GrantType.RefreshToken.value)) {
+                request.client.takeIf { it.id == effectiveClientId.orEmpty() }
+                    ?: DefaultClient(
+                        id = effectiveClientId.orEmpty(),
+                        redirectUris = request.client.redirectUris,
+                        grantTypes = request.client.grantTypes,
+                        responseTypes = request.client.responseTypes,
+                        scopes = request.client.scopes,
+                        audience = request.client.audience,
+                    )
+            } else {
+                DefaultClient(
+                    id = effectiveClientId.orEmpty(),
+                    redirectUris = request.client.redirectUris,
+                    grantTypes = request.client.grantTypes + GrantType.RefreshToken.value,
+                    responseTypes = request.client.responseTypes,
+                    scopes = request.client.scopes,
+                    audience = request.client.audience,
+                )
+            }
+            val updatedRequest = resolvedRequest
+                .withClient(updatedClient)
+                .markGrantTypeHandled(GrantType.RefreshToken.value)
+                .withGrantedScopes(grantedScopes)
+                .withGrantedAudience(record.grantedAudience)
+
+            val credentialAuthorization = options.credentialAuthorizationResolver?.invoke(updatedRequest, record.grantedAuthorizationDetails)
+
+            val now = Clock.System.now()
+            if (credentialAuthorization?.issuanceDeadline?.let { it <= now } == true) {
+                return AccessTokenResponseResult.Failure(
+                    resolvedRequest, OAuthError(OAuthErrorCodes.INVALID_GRANT, "Issuance deadline has expired"),
+                )
+            }
+            val sessionExpiresAt = session.expiresAt[TokenType.ACCESS_TOKEN]?.takeIf { it > now }
+            val accessTokenExpiresAt = credentialAuthorization?.issuanceDeadline?.let { minOf(it, now + DEFAULT_ACCESS_TOKEN_LIFETIME_SECONDS.seconds) }
+                ?: (sessionExpiresAt ?: (now + DEFAULT_ACCESS_TOKEN_LIFETIME_SECONDS.seconds))
+            val issuer = updatedRequest.issClaim ?: verifiedRefreshToken.issuer
+            val accessToken = accessTokenIssuer.issue(
+                defaultAccessTokenClaims(
+                    subject = subject,
+                    issuer = issuer,
+                    audience = record.grantedAudience.firstOrNull(),
+                    scopes = grantedScopes,
+                    issuedAt = now,
+                    expiresAt = accessTokenExpiresAt,
+                    additional = buildMap {
+                        putAll(session.clientAuthenticationClaims())
+                        putAll(updatedRequest.dpopAccessTokenClaims())
+                        credentialAuthorization?.let { putAll(it.tokenClaims()) }
+                        effectiveClientId?.let { put("client_id", it) }
+                        session.customAttributes["issuance_session_id"]?.let {
+                            put("issuance_session_id", it)
+                        }
+                    },
+                ),
+            )
+
+            val newRefreshToken = refreshTokenIssuer.issue(
+                RefreshTokenGenerationRequest(
+                    issuer = issuer,
+                    subject = subject,
+                    clientId = record.clientId,
+                    scopes = record.grantedScopes,
+                    expiresAt = record.expiresAt,
+                    sessionId = session.customAttributes["issuance_session_id"],
+                    issuedAt = now,
+                )
+            )
+            val newRecord = DefaultRefreshTokenRecord(
+                tokenSignature = refreshTokenIssuer.signature(newRefreshToken),
+                accessTokenRequest = updatedRequest.sanitizeForStorage(),
+                accessTokenSignature = accessTokenIssuer.signature(accessToken),
+                clientId = record.clientId,
+                grantedScopes = record.grantedScopes,
+                grantedAudience = record.grantedAudience,
+                session = session,
+                expiresAt = record.expiresAt,
+                grantedAuthorizationDetails = record.grantedAuthorizationDetails,
+                dpopJwkThumbprint = record.dpopJwkThumbprint ?: updatedRequest.refreshTokenDpopBinding(),
+            )
+
+            if (refreshTokenRepository.rotate(refreshTokenSignature, newRecord) == null) {
+                return AccessTokenResponseResult.Failure(
+                    resolvedRequest,
+                    OAuthError(OAuthErrorCodes.INVALID_GRANT, "Refresh token is invalid"),
+                )
+            }
+
+            val expiresIn = computeRemainingSeconds(accessTokenExpiresAt)
+            val scope = grantedScopes.takeIf { it.isNotEmpty() }?.joinToString(" ")
+
+            AccessTokenResponseResult.Success(
+                request = updatedRequest,
+                credentialAuthorization = credentialAuthorization,
+                response = AccessTokenResponse(
+                    accessToken = accessToken,
+                    tokenType = updatedRequest.accessTokenType(),
+                    expiresIn = expiresIn,
+                    refreshToken = newRefreshToken,
+                    scope = scope,
+                ),
+            )
+        } catch (e: DuplicateCodeException) {
+            AccessTokenResponseResult.Failure(
+                resolvedRequest,
+                OAuthError(OAuthErrorCodes.SERVER_ERROR, e.message),
+            )
+        } catch (e: InvalidTokenCredentialAuthorization) {
+            // The provider maps selection errors to invalid_request. The refresh
+            // token is still valid and has not been rotated at this point.
+            throw e
+        } catch (_: IllegalArgumentException) {
+            AccessTokenResponseResult.Failure(
+                resolvedRequest,
+                OAuthError(OAuthErrorCodes.INVALID_GRANT, "Refresh token is invalid"),
+            )
+        }
+    }
+
+    private fun computeRemainingSeconds(expiresAt: Instant): Long =
+        (expiresAt.epochSeconds - Clock.System.now().epochSeconds).coerceAtLeast(0)
+
+}

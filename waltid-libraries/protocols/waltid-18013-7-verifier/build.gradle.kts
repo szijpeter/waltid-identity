@@ -7,6 +7,11 @@ plugins {
 group = "id.walt.protocols"
 
 kotlin {
+    compilerOptions {
+        allWarningsAsErrors.set(true)
+    }
+
+
     sourceSets {
         commonMain.dependencies {
             // Coroutines
@@ -25,7 +30,7 @@ kotlin {
             implementation(identityLibs.kotlinx.serialization.json)
 
             implementation(identityLibs.optimumcode.jsonschemavalidator)
-            implementation("com.eygraber:jsonpathkt-kotlinx:3.0.2")
+            implementation(identityLibs.jsonpathkt)
 
             // CBOR
             implementation(identityLibs.kotlinx.serialization.cbor)
@@ -37,21 +42,21 @@ kotlin {
             implementation(project(":waltid-libraries:credentials:waltid-verification-policies2-vp"))
             implementation(project(":waltid-libraries:credentials:waltid-digital-credentials"))
             implementation(project(":waltid-libraries:credentials:waltid-mdoc-credentials2"))
+            implementation(project(":waltid-libraries:crypto:waltid-cose"))
+            implementation(project(":waltid-libraries:crypto:waltid-crypto2"))
+            implementation(project(":waltid-libraries:crypto:waltid-crypto2-migration-v1"))
             implementation(project(":waltid-libraries:web:waltid-ktor-notifications-core"))
-        }
-
-        jvmMain.dependencies {
-            implementation(identityLibs.bouncycastle.prov)
-            implementation(identityLibs.nimbus.jose.jwt)
         }
 
         commonTest.dependencies {
             implementation(kotlin("test"))
-            implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+            implementation(identityLibs.kotlinx.coroutines.test)
         }
 
         jvmTest.dependencies {
-            implementation("org.slf4j:slf4j-simple:2.0.17")
+            implementation(identityLibs.slf4j.simple)
+            implementation(identityLibs.bouncycastle.prov)
+            implementation(identityLibs.nimbus.jose.jwt)
         }
     }
 }

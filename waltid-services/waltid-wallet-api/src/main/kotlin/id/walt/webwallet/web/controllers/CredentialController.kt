@@ -1,4 +1,3 @@
-@file:OptIn(ExperimentalUuidApi::class)
 
 package id.walt.webwallet.web.controllers
 
@@ -19,7 +18,6 @@ import io.ktor.server.plugins.BadRequestException
 import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.util.*
-import kotlin.uuid.ExperimentalUuidApi
 
 fun Application.credentials() = walletRoute {
     route("credentials", {
@@ -201,7 +199,7 @@ fun Application.credentials() = walletRoute {
                 }
             }) {
                 val credentialId = call.parameters.getOrFail("credentialId")
-                val requestParameter = call.receiveNullable<NoteRequestParameter>()
+                val requestParameter = call.receive<NoteRequestParameter?>()
                 runCatching {
                     call.getWalletService().rejectCredential(
                         CredentialRequestParameter(

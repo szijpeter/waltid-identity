@@ -4,7 +4,10 @@ import id.walt.credentials.formats.DigitalCredential
 import id.walt.credentials.presentations.formats.VerifiablePresentation
 import id.walt.crypto.keys.DirectSerializedKey
 import id.walt.ktornotifications.core.KtorSessionNotifications
+import id.walt.policies2.vc.CredentialPolicyResult
 import id.walt.policies2.vc.VCPolicyList
+import id.walt.policies2.vc.policies.WebhookPolicy
+import id.walt.policies2.vc.policies.CredentialVerificationPolicy2
 import id.walt.policies2.vp.policies.VPPolicy2
 import id.walt.policies2.vp.policies.VPPolicyList
 import id.walt.verifier.openid.models.authorization.AuthorizationRequest
@@ -14,18 +17,30 @@ import io.ktor.http.*
 import kotlinx.datetime.DateTimeUnit
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.plus
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlin.time.Clock
 import kotlin.time.Instant
-import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
 
-@OptIn(ExperimentalUuidApi::class)
+/**
+ * How long a used session is kept when nothing configures retention.
+ *
+ * Ten years is not a considered policy, it is what this has always been; it stays the default so no existing
+ * deployment changes behaviour. Deployments with a real retention obligation should configure one.
+ */
+const val DEFAULT_RETENTION_YEARS: Int = 10
+
+/** How long an unused session survives when the request sets no expiry. */
+const val UNUSED_SESSION_LIFETIME_MINUTES: Int = 10
+
 @Serializable
 data class Verification2Session(
     /**
@@ -33,19 +48,17 @@ data class Verification2Session(
      */
     val id: String = Uuid.random().toString(),
 
-    val setup: VerificationSessionSetup,
+    var setup: VerificationSessionSetup,
     val data: JsonElement? = null, // Custom data
 
     val creationDate: Instant = Clock.System.now(),
 
     /**
      * (Optional) Expiration time
-     * Verification Session will expire if it is left unused (no presentation is pushed to the session)
-     *
-     * **The Session is no longer eligible for expiry if it was used and presentation data was made available**
-     * (no matter if successful or failed)
+     * New presentations and authorization request fetches are rejected after this time, even after use.
+     * Used sessions remain available for inspection until [retentionDate].
      */
-    val expirationDate: Instant? = Clock.System.now().plus(10, DateTimeUnit.MINUTE, TimeZone.UTC),
+    val expirationDate: Instant? = Clock.System.now().plus(UNUSED_SESSION_LIFETIME_MINUTES, DateTimeUnit.MINUTE, TimeZone.UTC),
 
     /**
      * (Optional) Retention date.
@@ -53,8 +66,11 @@ data class Verification2Session(
      *
      * After this date, it will be deleted with all associated verification information.
      * If you would like to keep data of successful/failed Verification Sessions indefinitely, set the retentionDate to null.
+     *
+     * Set from `retention_duration`/`retention_date` on the request, or from the verifier's configured retention
+     * when the request says nothing - see `VerificationSessionCreator.createVerificationSession`.
      */
-    val retentionDate: Instant = Clock.System.now().plus(10, DateTimeUnit.YEAR, TimeZone.UTC),
+    val retentionDate: Instant? = Clock.System.now().plus(DEFAULT_RETENTION_YEARS, DateTimeUnit.YEAR, TimeZone.UTC),
 
     /**
      * Current status for this Verification Session
@@ -62,9 +78,12 @@ data class Verification2Session(
     var status: VerificationSessionStatus,
     var attempted: Boolean = false,
 
-    val notifications: KtorSessionNotifications? = null,
+    var notifications: KtorSessionNotifications? = null,
 
     val reattemptable: Boolean = true,
+
+    /** Unique ID of the latest accepted presentation attempt, shared by its status callbacks. */
+    var presentationId: String? = null,
 
     /**
      * Minimal authorization request if request is provided by URL
@@ -79,8 +98,13 @@ data class Verification2Session(
     val authorizationRequestUrl: Url?,
 
     val signedAuthorizationRequestJwt: String? = null,
-    val ephemeralDecryptionKey: DirectSerializedKey? = null,
-    /** JWK Thumbprint for [ephemeralDecryptionKey] */
+    /** Opaque service-level reference used to resolve the request-object signing key after restart. */
+    val requestSigningKeyReference: String? = null,
+    var ephemeralDecryptionKey: DirectSerializedKey? = null,
+    /** Versioned crypto2 key used by new OpenID4VP JWE and Annex C HPKE sessions. */
+    @Transient
+    var crypto2EphemeralDecryptionKey: String? = null,
+    /** JWK thumbprint for the response-encryption key. */
     val jwkThumbprint: String? = null,
 
     /**
@@ -91,7 +115,7 @@ data class Verification2Session(
     /**
      * Policies
      */
-    val policies: DefinedVerificationPolicies = DefinedVerificationPolicies(),
+    var policies: DefinedVerificationPolicies = DefinedVerificationPolicies(),
 
     @SerialName("policy_results")
     var policyResults: Verifier2PolicyResults? = null,
@@ -107,19 +131,118 @@ data class Verification2Session(
     @SerialName("presented_raw_data")
     var presentedRawData: PresentedRawData? = null,
 
+    /**
+     * Every presentation per query id, in the order they were received.
+     * A query with `multiple: true` keeps each presentation, not only the last.
+     * A presentation object stored by an older version is read back as a one-element list.
+     */
+    @Serializable(with = PresentedPresentationsSerializer::class)
     @SerialName("presented_presentations")
-    var presentedPresentations: Map<String, VerifiablePresentation>? = null,
+    var presentedPresentations: Map<String, List<VerifiablePresentation>>? = null,
 
     @SerialName("presented_credentials")
     var presentedCredentials: Map<String, List<DigitalCredential>>? = null,
 
     var statusReason: String? = null,
+
+    /**
+     * A fresh cryptographic random value appended to the success `redirect_uri` per
+     * OID4VP 1.0 §implementation_considerations_direct_post (step 6).
+     *
+     * The Verifier's frontend receives this value when the wallet redirects the user browser
+     * back after a successful presentation, and MUST present it alongside the session's
+     * `transaction-id` to the Response Endpoint to fetch the VP Token. This prevents session
+     * fixation: only the browser that received the redirect can complete the flow.
+     *
+     * Null when no `successRedirectUri` was configured or the session hasn't been completed yet.
+     */
+    @SerialName("response_code")
+    var responseCode: String? = null,
+
+    /** Short-lived completion capability, independent of result retention. */
+    @SerialName("response_code_expires_at")
+    var responseCodeExpiresAt: Instant? = null,
+
+    /**
+     * Structured failure detail. Populated when the session ends in [VerificationSessionStatus.FAILED]
+     * (presentation validation, DCQL fulfillment, VC policy violations, or an OID4VP §8.5 wallet
+     * error response). Null for successful sessions or sessions that have not reached a failure
+     * state. Additive — legacy consumers that only read [status]/[statusReason] keep working.
+     */
+    @SerialName("failure")
+    var failure: SessionFailure? = null,
 ) {
+    /** Internal outbox generation of this stored snapshot. An attempt keeps the generation it loaded. */
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    var webhookGeneration: Long = 0
+
+    /** Completed outcome masked by a standalone verifier's pre-admission processing claim. */
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    var outcomeBeforeProcessingClaim: VerificationSessionStatus? = null
+
+    /** Keep internal delivery state when copying a session for storage or processing rollback. */
+    fun copyWithWebhookGeneration(generation: Long = webhookGeneration): Verification2Session =
+        copy().also { it.webhookGeneration = generation }
+
+    /** Request retrieval only transitions an idle session; it never resets an attempt's outcome. */
+    val needsInUseTransition: Boolean
+        get() = status.successful == null && status !in setOf(
+            VerificationSessionStatus.IN_USE,
+            VerificationSessionStatus.VALIDATING_RECEIVED_REQUEST,
+            VerificationSessionStatus.PROCESSING_FLOW,
+        )
+
+    /** Explicit lifecycle policy takes precedence over the persisted legacy reattemptable flag. */
+    val sessionUsage: VerificationSessionUsage
+        get() = setup.core.sessionUsage ?: if (reattemptable) VerificationSessionUsage.REUSABLE else VerificationSessionUsage.SINGLE_SUCCESS
+
+    val isConsumed: Boolean
+        get() = when (sessionUsage) {
+            VerificationSessionUsage.SINGLE_ATTEMPT -> attempted || status.successful != null
+            VerificationSessionUsage.SINGLE_SUCCESS -> status == VerificationSessionStatus.SUCCESSFUL
+            VerificationSessionUsage.REUSABLE -> false
+        }
+
+    fun requireAvailable(now: Instant = Clock.System.now()) {
+        require(setup !is ExternalReaderFlowSetup) { "External-reader sessions do not accept wallet requests or responses." }
+        require(expirationDate?.let { now < it } != false) { "This verification session is expired." }
+        require(!isConsumed) {
+            if (sessionUsage == VerificationSessionUsage.SINGLE_ATTEMPT) "This verification session has already received a presentation."
+            else "This verification session has already completed successfully."
+        }
+    }
+
+    /**
+     * When the stored session may be discarded, or null to keep it indefinitely.
+     *
+     * A session that was used - attempted, or finished either way - is kept until [retentionDate], which is
+     * null for a verifier configured to retain indefinitely. An unused one is dropped at [expirationDate], so
+     * an abandoned session never lingers because retention is generous.
+     */
+    fun persistenceExpirationDate(): Instant? =
+        if (attempted || status in setOf(VerificationSessionStatus.SUCCESSFUL, VerificationSessionStatus.FAILED)) retentionDate
+        else expirationDate ?: creationDate.plus(UNUSED_SESSION_LIFETIME_MINUTES, DateTimeUnit.MINUTE, TimeZone.UTC)
+
 
     fun deletePII() {
+        responseCode = null
+        responseCodeExpiresAt = null
+        setup = setup.publicView()
+        notifications = notifications?.withoutCredentials()
+        ephemeralDecryptionKey = null
+        crypto2EphemeralDecryptionKey = null
+        policies = policies.publicView()
         presentedRawData = null
         presentedPresentations = null
         presentedCredentials = null
+
+        fun redactPolicyResult(policyResult: CredentialPolicyResult) {
+            policyResult.result?.let { resultElement ->
+                policyResult.result = redactCredentialSubject(resultElement)
+            }
+        }
 
         policyResults?.vpPolicies?.values?.forEach { innerMap ->
             innerMap.values.forEach { policyResult ->
@@ -127,10 +250,67 @@ data class Verification2Session(
             }
         }
 
-        policyResults?.vcPolicies?.forEach { policyResult ->
-            policyResult.result?.let { resultElement ->
-                policyResult.result = redactCredentialSubject(resultElement)
-            }
+        buildList {
+            policyResults?.vcPolicies?.let(::addAll)
+            policyResults?.specificVcPolicies?.values?.flatten()?.let(::addAll)
+            (failure as? SessionFailure.VcPolicyViolations)?.violations?.let(::addAll)
+        }.forEach(::redactPolicyResult)
+
+        (failure as? SessionFailure.PresentationValidation)?.failedPolicies?.values
+            ?.flatMap { it.values }
+            ?.forEach { it.results = emptyMap() }
+    }
+
+    fun publicView(): Verification2Session = publicView(includeSameDeviceResult = false)
+
+    /** Release a same-device outcome only to the browser carrying the wallet redirect code. */
+    fun completionView(responseCode: String?): Verification2Session = completionView(responseCode, Clock.System.now())
+
+    internal fun completionView(responseCode: String?, now: Instant): Verification2Session {
+        if (setup is SameDeviceFlowSetup && status == VerificationSessionStatus.SUCCESSFUL) {
+            require(responseCode != null && responseCode == this.responseCode) { "A valid response_code is required to retrieve the same-device result." }
+            require(responseCodeExpiresAt?.let { now < it } == true) { "The same-device completion code has expired." }
+            return publicView(includeSameDeviceResult = true)
+        }
+        return publicView()
+    }
+
+    private fun publicView(includeSameDeviceResult: Boolean): Verification2Session = copy(
+        setup = setup.publicView(),
+        notifications = notifications?.withoutCredentials(),
+        policies = policies.publicView(),
+        policyResults = policyResults?.let { results ->
+            results.copy(
+                vcPolicies = results.vcPolicies.map { it.copy(policy = it.policy.publicView()) },
+                specificVcPolicies = results.specificVcPolicies.mapValues { (_, policies) ->
+                    policies.map { it.copy(policy = it.policy.publicView()) }
+                },
+            )
+        },
+        failure = when (val failure = failure) {
+            is SessionFailure.VcPolicyViolations -> failure.copy(
+                violations = failure.violations.map { it.copy(policy = it.policy.publicView()) },
+            )
+            else -> failure
+        },
+        ephemeralDecryptionKey = null,
+        crypto2EphemeralDecryptionKey = null,
+        responseCode = null,
+        responseCodeExpiresAt = null,
+    ).let { view ->
+        if (setup !is SameDeviceFlowSetup || includeSameDeviceResult) view else {
+            val failed = status == VerificationSessionStatus.FAILED
+            val diagnostics = failure?.takeIf { failed }?.diagnosticView()
+            view.copy(
+                presentedRawData = null,
+                presentedPresentations = null,
+                presentedCredentials = null,
+                policyResults = policyResults?.takeIf { failed }?.diagnosticView(),
+                presentationValidationResults = presentationValidationResults?.takeIf { failed }
+                    ?.mapValues { (_, results) -> results.mapValues { (_, result) -> result.diagnosticView() } },
+                failure = diagnostics,
+                statusReason = if (failed) diagnostics?.reason ?: "Verification failed." else null,
+            )
         }
     }
 
@@ -188,9 +368,9 @@ data class Verification2Session(
     @Serializable
     data class VerificationSessionRedirects(
         @SerialName("success_redirect_uri")
-        var successRedirectUri: String? = null,
+        var successRedirectUri: Url? = null,
         @SerialName("error_redirect_uri")
-        val errorRedirectUri: String? = null,
+        val errorRedirectUri: Url? = null,
     )
 
 
@@ -262,6 +442,23 @@ data class Verification2Session(
         /**
          * Data object passed to a platform API (optionally signed)
          */
-        DC_API
+        DC_API,
+
+        /** Completed ISO 18013-5 exchange owned by an external reader. */
+        EXTERNAL_READER
     }
 }
+
+internal fun Verification2Session.DefinedVerificationPolicies.publicView() = copy(
+    vc_policies = vc_policies?.publicView(),
+    specific_vc_policies = specific_vc_policies?.mapValues { (_, policies) -> policies.publicView() },
+)
+
+private fun VCPolicyList.publicView() = copy(policies = policies.map { it.publicView() })
+
+internal fun CredentialVerificationPolicy2.publicView(): CredentialVerificationPolicy2 =
+    if (this is WebhookPolicy) copy(
+        basicAuthUsername = null,
+        basicAuthPassword = null,
+        bearerAuthToken = null,
+    ) else this

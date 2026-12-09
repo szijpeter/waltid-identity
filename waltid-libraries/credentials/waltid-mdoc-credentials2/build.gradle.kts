@@ -1,5 +1,5 @@
 plugins {
-    id("waltid.multiplatform.library")
+    id("waltid.full.library")
     id("waltid.publish.maven")
     id("waltid.publish.npm")
 }
@@ -24,14 +24,14 @@ kotlin {
             // JSON
             implementation(identityLibs.kotlinx.serialization.json)
 
-            implementation("com.eygraber:jsonpathkt-kotlinx:3.0.2")
+            implementation(identityLibs.jsonpathkt)
 
             // CBOR
-            implementation("org.jetbrains.kotlinx:kotlinx-serialization-core:1.9.0")
+            implementation(identityLibs.kotlinx.serialization.json)
             implementation(identityLibs.kotlinx.serialization.cbor)
 
             // Crypto
-            implementation("org.kotlincrypto.random:crypto-rand:0.6.0") // SecureRandom
+            implementation(identityLibs.kotlincrypto.random) // SecureRandom
 
             implementation(identityLibs.kotlincrypto.hash.sha2) // SHA-224, SHA-256, SHA-384, SHA-512, SHA-512/t, SHA-512/224, SHA-512/256
             implementation(identityLibs.kotlincrypto.macs.hmac.sha2)
@@ -39,18 +39,19 @@ kotlin {
             /*
              * walt.id:
              */
+            implementation(project(":waltid-libraries:credentials:waltid-credential-mapping"))
             api(project(":waltid-libraries:crypto:waltid-cose"))
-            implementation(project(":waltid-libraries:crypto:waltid-crypto"))
+            api(project(":waltid-libraries:crypto:waltid-crypto"))
+            api(project(":waltid-libraries:crypto:waltid-crypto2"))
+            implementation(project(":waltid-libraries:crypto:waltid-jose"))
+            api(project(":waltid-libraries:crypto:waltid-x509"))
         }
         commonTest.dependencies {
             implementation(kotlin("test"))
-            implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+            implementation(identityLibs.kotlinx.coroutines.test)
         }
         jvmTest.dependencies {
-            implementation("org.slf4j:slf4j-simple:2.0.17")
-            implementation(project(":waltid-libraries:credentials:waltid-verification-policies2-vp"))
-            implementation(project(":waltid-libraries:credentials:waltid-digital-credentials"))
-            implementation(project(":waltid-libraries:protocols:waltid-openid4vp"))
+            implementation(identityLibs.slf4j.simple)
         }
     }
 }

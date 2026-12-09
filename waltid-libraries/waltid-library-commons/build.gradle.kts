@@ -6,17 +6,23 @@ plugins {
 group = "id.walt.library-commons"
 
 kotlin {
-    js(IR) {
+    compilerOptions {
+        allWarningsAsErrors.set(true)
+    }
+
+    js {
         outputModuleName = "library-commons"
     }
 
     sourceSets {
         commonMain.dependencies {
+            // Needed by the suspend-transform compiler plugin of the multiplatform convention
+            implementation(identityLibs.kotlinx.coroutines.core)
         }
         commonTest.dependencies {
             implementation(kotlin("test-common"))
             implementation(kotlin("test-annotations-common"))
-            implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+            implementation(identityLibs.kotlinx.coroutines.test)
         }
         jvmMain.dependencies {
 

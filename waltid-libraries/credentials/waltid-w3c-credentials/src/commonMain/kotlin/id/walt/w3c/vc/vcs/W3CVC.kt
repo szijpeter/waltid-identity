@@ -1,6 +1,9 @@
 package id.walt.w3c.vc.vcs
 
 import id.walt.crypto.keys.Key
+import id.walt.crypto2.jose.CompactJws
+import id.walt.crypto2.jose.JwsAlgorithm
+import id.walt.crypto2.keys.Key as Crypto2Key
 import id.walt.crypto.utils.JsonUtils.toJsonElement
 import id.walt.sdjwt.SDJwt
 import id.walt.sdjwt.SDMap
@@ -9,7 +12,6 @@ import id.walt.sdjwt.SDPayload
 import id.walt.w3c.schemes.JwsSignatureScheme
 import id.walt.w3c.schemes.JwsSignatureScheme.JwsHeader
 import id.walt.w3c.schemes.JwsSignatureScheme.JwsOption
-import io.ktor.utils.io.core.*
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.descriptors.SerialDescriptor
@@ -47,6 +49,12 @@ data class W3CVC(
     fun toJson(): String = Json.encodeToString(content)
     fun toPrettyJson(): String = prettyJson.encodeToString(content)
 
+    fun isV2(): Boolean {
+        val context = get("@context") ?: return false
+        return context.w3cContextUrls()?.contains(W3CV2DataModel.defaultContext.first()) == true
+    }
+
+    @Deprecated("Use the crypto2 overload accepting a Key and JwsAlgorithm")
     @JvmBlocking
     @JvmAsync
     @JsPromise
@@ -63,34 +71,46 @@ data class W3CVC(
         additionalJwtOptions: Map<String, JsonElement> = emptyMap()
     ): String {
         val kid = issuerKid ?: issuerKey.getKeyId()
-        val payload = JwsSignatureScheme().toPayload(
-            data = this.toJsonObject(),
-            jwtOptions = mapOf(
-                JwsOption.ISSUER to JsonPrimitive(issuerId),
-                JwsOption.SUBJECT to JsonPrimitive(subjectDid),
-                *(additionalJwtOptions.entries.map { it.toPair() }.toTypedArray())
-            )
-        )
-
-        val sdPayload = SDPayload.createSDPayload(
-            payload,
-            SDMapBuilder(disclosureMap.decoyMode).addField(JwsOption.VC, sd = false, children = disclosureMap).build()
-        )
-        val signable = Json.encodeToString(sdPayload.undisclosedPayload).toByteArray()
-
+        val input = sdJwtSigningInput(issuerId, subjectDid, disclosureMap, additionalJwtOptions)
         val signed = issuerKey.signJws(
-            signable, additionalJwtHeaders.plus(
-                mapOf(
-                    JwsHeader.KEY_ID to kid.toJsonElement()
-                )
-            )
+            input.signable, mapOf(
+                JwsHeader.KEY_ID to kid.toJsonElement(),
+                "typ" to input.typ.toJsonElement()
+            ).plus(additionalJwtHeaders)
         )
         return SDJwt.createFromSignedJwt(
             signedJwt = signed,
-            sdPayload = sdPayload
+            sdPayload = input.payload
         ).toString().plus("~")
     }
 
+    @JsExport.Ignore
+    suspend fun signSdJwt(
+        issuerKey: Crypto2Key,
+        algorithm: JwsAlgorithm,
+        issuerId: String,
+        issuerKid: String? = null,
+        subjectDid: String,
+        disclosureMap: SDMap,
+        additionalJwtHeaders: Map<String, JsonElement> = emptyMap(),
+        additionalJwtOptions: Map<String, JsonElement> = emptyMap(),
+    ): String {
+        val input = sdJwtSigningInput(issuerId, subjectDid, disclosureMap, additionalJwtOptions)
+        val signed = CompactJws.sign(
+            payload = input.signable,
+            key = issuerKey,
+            algorithm = algorithm,
+            protectedHeader = JsonObject(
+                mapOf(
+                    JwsHeader.KEY_ID to JsonPrimitive(issuerKid ?: issuerKey.id.value),
+                    "typ" to JsonPrimitive(input.typ),
+                ) + additionalJwtHeaders
+            ),
+        )
+        return SDJwt.createFromSignedJwt(signed, input.payload).toString().plus("~")
+    }
+
+    @Deprecated("Use the crypto2 overload accepting a Key and JwsAlgorithm")
     @JvmBlocking
     @JvmAsync
     @JsPromise
@@ -106,19 +126,89 @@ data class W3CVC(
         additionalJwtOptions: Map<String, JsonElement> = emptyMap()
     ): String {
         val kid = issuerKid ?: issuerKey.getKeyId()
+        val typHeader = if (isV2()) "vc+jwt" else "JWT"
+        val baseHeaders = mapOf(
+            JwsHeader.KEY_ID to kid.toJsonElement(),
+            "typ" to typHeader.toJsonElement(),
+        )
 
         return JwsSignatureScheme().sign(
             data = this.toJsonObject(),
             key = issuerKey,
+            jwtHeaders = baseHeaders + additionalJwtHeader,
+            jwtOptions = signingJwtOptions(issuerId, subjectDid, additionalJwtOptions),
+            wrapInVc = !isV2()
+        )
+    }
+
+    private fun signingJwtOptions(
+        issuerId: String?,
+        subjectDid: String,
+        additionalJwtOptions: Map<String, JsonElement>,
+    ): Map<String, JsonElement> = buildMap {
+        put(JwsOption.ISSUER, JsonPrimitive(issuerId))
+        if (subjectDid.isNotBlank()) put(JwsOption.SUBJECT, JsonPrimitive(subjectDid))
+        putAll(additionalJwtOptions)
+    }
+
+    private fun sdJwtSigningInput(
+        issuerId: String,
+        subjectDid: String,
+        disclosureMap: SDMap,
+        additionalJwtOptions: Map<String, JsonElement>,
+    ): SdJwtSigningInput {
+        val wrapInVc = !isV2()
+        val payload = JwsSignatureScheme().toPayload(
+            data = toJsonObject(),
+            jwtOptions = signingJwtOptions(issuerId, subjectDid, additionalJwtOptions),
+            wrapInVc = wrapInVc,
+        )
+        val sdPayload = SDPayload.createSDPayload(
+            payload,
+            if (wrapInVc) {
+                SDMapBuilder(disclosureMap.decoyMode).addField(
+                    JwsOption.VC,
+                    sd = false,
+                    children = disclosureMap,
+                ).build()
+            } else disclosureMap,
+        )
+        // Per vc-jose-cose, W3C VCDM secured with SD-JWT uses vc+sd-jwt for both data model versions.
+        return SdJwtSigningInput(
+            payload = sdPayload,
+            signable = Json.encodeToString(sdPayload.undisclosedPayload).encodeToByteArray(),
+            typ = "vc+sd-jwt",
+        )
+    }
+
+    private data class SdJwtSigningInput(
+        val payload: SDPayload,
+        val signable: ByteArray,
+        val typ: String,
+    )
+
+    @JsExport.Ignore
+    suspend fun signJws(
+        issuerKey: Crypto2Key,
+        algorithm: JwsAlgorithm,
+        issuerId: String?,
+        issuerKid: String? = null,
+        subjectDid: String,
+        additionalJwtHeader: Map<String, JsonElement> = emptyMap(),
+        additionalJwtOptions: Map<String, JsonElement> = emptyMap(),
+    ): String {
+        val kid = issuerKid ?: issuerKey.id.value
+        val typHeader = if (isV2()) "vc+jwt" else "JWT"
+        return JwsSignatureScheme().sign(
+            data = toJsonObject(),
+            key = issuerKey,
+            algorithm = algorithm,
             jwtHeaders = mapOf(
-                JwsHeader.KEY_ID to kid.toJsonElement(),
-                *(additionalJwtHeader.entries.map { it.toPair() }.toTypedArray())
-            ),
-            jwtOptions = mapOf(
-                JwsOption.ISSUER to JsonPrimitive(issuerId),
-                JwsOption.SUBJECT to JsonPrimitive(subjectDid),
-                *(additionalJwtOptions.entries.map { it.toPair() }.toTypedArray())
-            ),
+                JwsHeader.KEY_ID to JsonPrimitive(kid),
+                "typ" to JsonPrimitive(typHeader),
+            ) + additionalJwtHeader,
+            jwtOptions = signingJwtOptions(issuerId, subjectDid, additionalJwtOptions),
+            wrapInVc = !isV2(),
         )
     }
 

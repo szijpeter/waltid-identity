@@ -1,3 +1,42 @@
+# Unreleased
+
+### Azure HSM signing keys (WAL-1895)
+
+- Fix `EC-HSM` and `RSA-HSM` public-key parsing in the Azure SDK and REST adapters. The SDK keeps signing with the vault version matching the stored public key after rotation.
+- SDK key IDs should use the bare key name. Legacy `keys/<name>` records are also accepted again; 1.3.0 requires the bare name. REST key IDs remain vault URLs.
+- Preserve crypto exception causes while limiting normal Issuer2 failure logs to the request ID and failure class. Credential error responses keep their generic `server_error` description.
+
+### Issuer 2 mdoc claim paths loaded from HOCON
+
+- In `credential-issuer-metadata.conf`, unquoted JSON integers beyond the 64-bit range now retain their exact numeric value in `mso_mdoc` claim paths after the namespace and data-element segments. Quoted values and oversized zero-padded tokens remain strings. Other configuration files and JSON-valued fields retain their existing parsing behaviour.
+
+### Issuer 2 and Wallet 2 API responses
+
+- Issuer 2 profile and session responses now report the issuer signing key as `{"type":"redacted"}`. The generated OpenAPI profile examples use the same value.
+- With Wallet 2 authentication enabled, `GET /wallet` returns only the caller's wallet IDs with `Cache-Control: no-store`. Accounts without wallets receive an empty list.
+
+### Issuer trust for keys from `x5c`
+
+New `x509-trust` credential policy (verification policies 2). It takes caller-supplied `trustRoots` (PEM or base64 DER) and trusts the credential issuer when the signing certificate is one of them or chains to one. Certificates inside the credential are never used as anchors, and no system trust store is consulted. It supports SD-JWT VC, W3C VCs secured as JWT or COSE, and mdoc.
+
+```json
+{ "policy": "x509-trust", "trustRoots": ["-----BEGIN CERTIFICATE-----..."] }
+```
+
+`x509-trust` also binds the signing certificate to the claimed issuer. An `https` issuer must equal a URI SAN of the certificate exactly, or its host must equal a DNS SAN (no wildcards). For a W3C VC the claimed issuer is `issuer` (or `vc.issuer`): a JWT `iss` must equal it when both are present, and a W3C VC with neither is rejected. An SD-JWT VC or mdoc without an issuer is accepted, because the certificate subject is then the issuer. DID and other issuer forms are rejected. The result reports `issuer_binding` (`URI`, `DNS` or `CERTIFICATE_SUBJECT`).
+
+`signature` still checks only the signature: it does not check an `x5c` chain against any root. Pair it with `x509-trust`, `etsi-trust-list` or (for mdoc) `vical`. `x509-trust` in turn does not verify the signature, so run both.
+
+### Wallet2 client attestation compatibility
+
+Client attestation freshness adds `CLIENT_ATTESTATION_FRESHNESS` to the public issuance-record enum. Exhaustive enum consumers must handle this value. Storage is forward-only: older library/service versions cannot read a wallet store containing these records. Downgrading or sharing that store with older readers is unsupported while freshness records remain. No database schema migration is required.
+
+Authorization server discovery now checks the issuer identifier exactly, including trailing slashes, through both legacy and detailed resolver methods. A mismatch raises `AuthorizationServerIssuerMismatchException` immediately; it is not treated as a parse failure or retried through another discovery document. HTTP, network and parse fallback remains supported.
+
+### Breaking: `waltid-dcql-jvm` ABI
+
+`DcqlDisclosure` now includes optional `location: List<JsonElement>? = null`. Kotlin source that used the two-argument constructor or `copy` remains valid because of the default. JVM consumers compiled against `waltid-dcql-jvm` 1.0.0 must rebuild: constructor and `copy` descriptors change from `(Ljava/lang/String;Lkotlinx/serialization/json/JsonElement;)` to three-argument forms. This is an approved breaking release; there is no dual-ABI shim.
+
 # 2025.1:
 
 Here's a look at what's new in our latest update! We've been busy aligning with major industry

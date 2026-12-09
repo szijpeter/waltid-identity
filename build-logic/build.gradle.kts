@@ -1,5 +1,24 @@
+import org.gradle.api.artifacts.VersionCatalogsExtension
+
 plugins {
     `kotlin-dsl`
+}
+
+val identityCatalog = extensions.getByType<VersionCatalogsExtension>().named("identityLibs")
+val dokkaJacksonPinnedVersion = identityCatalog.findVersion("jackson-core").get().requiredVersion
+val dokkaJacksonAffectedModules = listOf(
+    "com.fasterxml.jackson.core:jackson-core",
+    "com.fasterxml.jackson.core:jackson-databind",
+)
+val dokkaJacksonForcedCoordinates = dokkaJacksonAffectedModules.map { "$it:$dokkaJacksonPinnedVersion" }
+
+configurations.configureEach {
+    // Force-pin vulnerable transitive dependencies brought in by Dokka -> dokka-core.
+    // Dokka 2.2.0 brings Jackson 2.15.3, which Snyk flags via:
+    // SNYK-JAVA-COMFASTERXMLJACKSONCORE-15365924, -15907551, -17434790,
+    // -17440366, -17440598, and -17457695. Reuse the repo-wide Jackson 2.x
+    // pin (`jackson-core`) for the build-logic classpath.
+    resolutionStrategy.force(*dokkaJacksonForcedCoordinates.toTypedArray())
 }
 
 dependencies {
@@ -10,6 +29,8 @@ dependencies {
 
     // Kotlin
     implementation(identityLibs.kotlin.gradle.plugin)
+    // Public KLib dump parser only; ABI checks remain owned by the Kotlin Gradle plugin.
+    implementation(identityLibs.binary.compatibility.validator)
 
     // Serialization
     implementation(identityLibs.kotlin.plugin.serialization)
@@ -28,6 +49,9 @@ dependencies {
     // Buildconfig
     implementation(identityLibs.buildconfig.plugin)
 
+    // Documentation
+    implementation(identityLibs.dokka.gradle.plugin)
+
     // Gradle Shadow
     implementation(identityLibs.gradle.shadow)
 
@@ -37,12 +61,27 @@ dependencies {
     // Dependency information
     implementation(identityLibs.benmanes.versions)
     //implementation(identityLibs.owasp.dependencycheck)
-    implementation("com.github.jk1.dependency-license-report:com.github.jk1.dependency-license-report.gradle.plugin:3.0.1")
+    implementation(identityLibs.dependency.license.report.gradle.plugin)
+    implementation(identityLibs.licensee.gradle.plugin)
+    // Shadow 9.x puts plexus-xml on the plugin classpath; Licensee's Maven model builder then
+    // needs an XmlService provider visible to ServiceLoader.
+    implementation(identityLibs.maven.xml)
 
     // Android
     implementation(identityLibs.android.gradle.plugin)
-    implementation(identityLibs.jetbrains.compose)
+
+    // Persistence
+    implementation(identityLibs.sqldelight.gradle.plugin)
+
+    // X.509 certificate generation (waltid.x509)
+    implementation(identityLibs.bouncycastle.pkix)
 
     // Tests
     implementation(identityLibs.mokkery.gradle.plugin)
+    testImplementation(kotlin("test-junit"))
+    testImplementation(gradleTestKit())
+}
+
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    systemProperty("walletRoborazziVersion", identityCatalog.findVersion("roborazzi").get().requiredVersion)
 }

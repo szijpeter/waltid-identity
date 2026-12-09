@@ -10,6 +10,7 @@ group = "id.walt.protocols"
 kotlin {
 
     sourceSets {
+        jvmTest.get().kotlin.srcDir("../../sdjwt/waltid-sdjwt/src/typeMetadataTestFixtures/kotlin")
         commonMain.dependencies {
             // Coroutines
             implementation(identityLibs.kotlinx.coroutines.core)
@@ -27,7 +28,7 @@ kotlin {
             implementation(identityLibs.kotlinx.serialization.json)
 
             implementation(identityLibs.optimumcode.jsonschemavalidator)
-            implementation("com.eygraber:jsonpathkt-kotlinx:3.0.2")
+            implementation(identityLibs.jsonpathkt)
 
             // CBOR
             implementation(identityLibs.kotlinx.serialization.cbor)
@@ -36,26 +37,42 @@ kotlin {
              * walt.id:
              */
             implementation(project(":waltid-libraries:protocols:waltid-openid4vp"))
+            implementation(project(":waltid-libraries:protocols:waltid-openid4vp-clientidprefix"))
             implementation(project(":waltid-libraries:credentials:waltid-dcql"))
+            api(project(":waltid-libraries:credentials:waltid-mdoc-proximity"))
             implementation(project(":waltid-libraries:credentials:waltid-verification-policies2"))
             implementation(project(":waltid-libraries:credentials:waltid-verification-policies2-vp"))
             implementation(project(":waltid-libraries:credentials:waltid-digital-credentials"))
             implementation(project(":waltid-libraries:web:waltid-ktor-notifications-core"))
 
             implementation(project(":waltid-libraries:protocols:waltid-18013-7-verifier"))
+            implementation(project(":waltid-libraries:crypto:waltid-crypto2"))
+            implementation(project(":waltid-libraries:crypto:waltid-jose"))
+            implementation(project(":waltid-libraries:waltid-did"))
         }
 
         jvmMain.dependencies {
             implementation(project(":waltid-libraries:crypto:waltid-cose"))
+            // For the shared Client Identifier Prefix vocabulary and the canonical x509_hash
+            // derivation, so that producing a client_id here and verifying it wallet-side cannot
+            // drift apart. See X509Hash.hashOfCertificate.
+            implementation(project(":waltid-libraries:protocols:waltid-openid4vp-clientidprefix"))
         }
 
         commonTest.dependencies {
             implementation(kotlin("test"))
-            implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+            implementation(identityLibs.kotlinx.coroutines.test)
         }
 
         jvmTest.dependencies {
-            implementation("org.slf4j:slf4j-simple:2.0.17")
+            implementation(project(":waltid-libraries:credentials:waltid-digital-credentials-examples"))
+            implementation(identityLibs.ktor.client.mock)
+            implementation(identityLibs.nimbus.jose.jwt)
+            implementation(identityLibs.slf4j.simple)
+            implementation(identityLibs.ktor.server.test.host)
+            implementation(project(":waltid-libraries:crypto:waltid-crypto2-migration-v1"))
+            implementation(project(":waltid-libraries:protocols:waltid-openid4vp-clientidprefix"))
+            implementation(project(":waltid-libraries:crypto:waltid-x509"))
         }
     }
 }

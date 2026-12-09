@@ -7,6 +7,7 @@ import id.walt.commons.config.statics.RunConfiguration
 import id.walt.commons.config.statics.ServiceConfig
 import io.github.smiley4.ktoropenapi.OpenApi
 import io.github.smiley4.ktoropenapi.config.*
+import io.github.smiley4.ktoropenapi.config.ExampleEncoder.toStructuredJsonObject
 import io.github.smiley4.ktoropenapi.config.descriptors.*
 import io.github.smiley4.ktoropenapi.get
 import io.github.smiley4.ktoropenapi.openApi
@@ -18,6 +19,7 @@ import io.github.smiley4.schemakenerator.reflection.analyzer.MinimalTypeData
 import io.github.smiley4.schemakenerator.reflection.analyzer.ReflectionTypeAnalyzerModule
 import io.github.smiley4.schemakenerator.serialization.analyzer.SerializationTypeAnalyzerModule
 import io.github.smiley4.schemakenerator.serialization.data.InitialSerialDescriptorTypeData
+import io.github.smiley4.schemakenerator.swagger.SwaggerSteps.RequiredHandling
 import io.github.smiley4.schemakenerator.swagger.generator.SwaggerSchemaGenerationModule
 import io.klogging.noCoLogger
 import io.ktor.server.application.*
@@ -26,15 +28,25 @@ import io.ktor.server.routing.*
 import io.swagger.v3.oas.models.media.Discriminator
 import io.swagger.v3.oas.models.media.Schema
 import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.InternalSerializationApi
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SealedSerializationApi
 import kotlinx.serialization.descriptors.*
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.serializer
 import kotlin.time.Duration.Companion.nanoseconds
 import kotlin.time.Instant
-import kotlin.uuid.ExperimentalUuidApi
 
 object OpenApiModule {
 
     private val logger = noCoLogger("OpenAPI")
+
+    /** JSON shape written into OpenAPI examples when the declared body type is not a KType. */
+    val openApiExampleJson = Json {
+        explicitNulls = false
+        encodeDefaults = false
+    }
 
     object OpenApiConfig {
         var customInfo: (InfoConfig.() -> Unit)? = null
@@ -43,89 +55,17 @@ object OpenApiModule {
     }
 
     // Module
-    @OptIn(ExperimentalUuidApi::class)
     fun Application.enable() {
+        val basePath = rootPath.trim('/').takeIf { it.isNotEmpty() }
         install(OpenApi) {
 
             schemas {
-                val kotlinxGenerator = SchemaGenerator.kotlinx {
-                    explicitNullTypes = false
-                    customAnalyzer(ContextualSerializationTypeAnalyzerModule)
-                    customAnalyzer(FixSealedClassInheritanceModule)
-                    customGenerator(FixSealedClassInheritanceModule)
-                    customGenerator(FixJsonCustomParameters)
-                    overwrite(SchemaGenerator.TypeOverwrites.KotlinUuid())
-                    overwrite(SchemaGenerator.TypeOverwrites.File())
-                    overwrite(SchemaGenerator.TypeOverwrites.Instant())
-                    overwrite(CustomTypeOverrides.KotlinxInstant())
-                    overwrite(CustomTypeOverrides.JsonArray())
-                    overwrite(CustomTypeOverrides.JsonObject())
-                    overwrite(CustomTypeOverrides.JsonElement())
-                    overwrite(CustomTypeOverrides.SdMap())
-                    overwrite(CustomTypeOverrides.QuickFixPolymorphic())
-                }
-                val reflectionGenerator = SchemaGenerator.reflection {
-                    explicitNullTypes = false
-                    customGenerator(FixJsonCustomParameters)
-                    overwrite(SchemaGenerator.TypeOverwrites.KotlinUuid())
-                    overwrite(SchemaGenerator.TypeOverwrites.File())
-                    overwrite(SchemaGenerator.TypeOverwrites.Instant())
-                    overwrite(CustomTypeOverrides.KotlinxInstant())
-                    overwrite(CustomTypeOverrides.JsonArray())
-                    overwrite(CustomTypeOverrides.JsonObject())
-                    overwrite(CustomTypeOverrides.JsonElement())
-                    overwrite(CustomTypeOverrides.SdMap())
-                }
+                generator = createGenerator()
 
-                fun InitialTypeData.schemaName() =
-                    when (this) {
-                        is InitialKTypeData -> "${this.type} (KType)"
-                        is InitialSerialDescriptorTypeData -> "${this.type.serialName} (Serialname)"
-                        else -> error("Unknown data type $this")
-                    }
-
-                generator = { type ->
-                    runCatching {
-                        kotlinxGenerator.invoke(type)
-                    }.recoverCatching {
-                        logger.debug { "Failed kotlinx schema generation, trying reflection schema generation for: \"${type.schemaName()}\", due to: \"${it.message}\"." }
-                        reflectionGenerator.invoke(type)
-                    }.getOrThrow()
-                }
             }
 
             examples {
-                val kotlinxEncoder = ExampleEncoder.kotlinx()
-                val reflectionEncoder = ExampleEncoder.internal()
-
-                fun TypeDescriptor.typeName(): String = when (this) {
-                    is SwaggerTypeDescriptor -> "${schema.name} ${schema.type} (SwaggerType)"
-                    is KTypeDescriptor -> type.simpleName + "<" + type.arguments.joinToString { it.type?.simpleName.toString() } + "> (KType)"
-                    is SerialTypeDescriptor -> "${descriptor.serialName} (SerialType)"
-                    is AnyOfTypeDescriptor -> "Any of ${this.types.map { it.typeName() }} (AnyOfType)"
-                    is ArrayTypeDescriptor -> "Array of ${this.type.typeName()} (ArrayType)"
-                    is EmptyTypeDescriptor -> "Empty Type (EmptyType)"
-                    is RefTypeDescriptor -> "$schemaId (RefType)"
-                }
-
-                exampleEncoder = { type, example ->
-                    val isStringType = when (type) {
-                        is KTypeDescriptor -> type.type.classifier == String::class
-                        is SerialTypeDescriptor -> type.descriptor.serialName == "kotlin.String"
-                        else -> false
-                    }
-
-                    if (example is String && isStringType) {
-                        example
-                    } else {
-                        runCatching {
-                            kotlinxEncoder.invoke(type, example)
-                        }.recoverCatching {
-                            logger.debug { "Failed kotlinx example encoding, trying internal example encoder for: \"${type?.typeName()}\", due to: \"${it.message}\". Example in question: $example" }
-                            reflectionEncoder.invoke(type, example)
-                        }.getOrThrow()
-                    }
-                }
+                exampleEncoder = createExampleEncoder()
             }
 
             info {
@@ -164,19 +104,21 @@ object OpenApiModule {
         }
 
         routing {
+            val specPath = basePath?.let { "/$it/api.json" } ?: "/api.json"
+            val swaggerPath = basePath?.let { "/$it/swagger" } ?: "/swagger"
             route("api.json") {
                 openApi()
             }
 
             route("swagger") {
-                swaggerUI("/api.json") {
+                swaggerUI(specPath) {
                     filter = true
                     // onlineSpecValidator()
                 }
             }
 
             route("redoc") {
-                redoc("/api.json")
+                redoc(specPath)
             }
 
             get("/", {
@@ -185,10 +127,120 @@ object OpenApiModule {
                 hidden = true
                 summary = "Redirect to swagger interface for API documentation"
             }) {
-                call.respondRedirect("swagger")
+                call.respondRedirect(swaggerPath)
             }
         }
     }
+
+    /**
+     * kotlinx [ExampleEncoder.kotlinx] only serializes [KTypeDescriptor] values. Bodies declared
+     * with `anyOf` or a serial descriptor are returned unchanged, and Swagger then writes them with
+     * Jackson. That drops `@SerialName` (for example `txCode.input_mode`) and kotlinx JSON types
+     * such as [JsonElement] and `SDMap`.
+     */
+    fun createExampleEncoder(): (TypeDescriptor?, Any?) -> Any? {
+        val kotlinxEncoder = ExampleEncoder.kotlinx()
+        val reflectionEncoder = ExampleEncoder.internal()
+        return { type, example ->
+            val isStringType = when (type) {
+                is KTypeDescriptor -> type.type.classifier == String::class
+                is SerialTypeDescriptor -> type.descriptor.serialName == "kotlin.String"
+                else -> false
+            }
+
+            if (example == null) {
+                null
+            } else if (example is String && isStringType) {
+                example
+            } else if (example is JsonElement) {
+                Json.encodeToString(example).toStructuredJsonObject()
+            } else {
+                val encoded = runCatching { kotlinxEncoder.invoke(type, example) }.getOrElse { error ->
+                    logger.debug { "Failed kotlinx example encoding for \"${type?.typeName()}\": ${error.message}" }
+                    null
+                }
+                if (encoded != null && encoded !== example) {
+                    encoded
+                } else {
+                    runCatching { encodeSerializableExample(example) }.recoverCatching { error ->
+                        logger.debug {
+                            "Failed serializable example encoding for \"${type?.typeName()}\", trying internal encoder: ${error.message}"
+                        }
+                        reflectionEncoder.invoke(type, example)
+                    }.getOrThrow()
+                }
+            }
+        }
+    }
+
+    @OptIn(InternalSerializationApi::class)
+    private fun encodeSerializableExample(example: Any): Any? {
+        @Suppress("UNCHECKED_CAST")
+        val serializer = example::class.serializer() as KSerializer<Any>
+        return openApiExampleJson.encodeToString(serializer, example).toStructuredJsonObject()
+    }
+
+    fun createGenerator(): GenericSchemaGenerator {
+        // Document what requests may actually send: nullable properties accept null, and properties
+        // with a default value may be omitted.
+        val kotlinxGenerator = SchemaGenerator.kotlinx {
+            explicitNullTypes = true
+            optionals = RequiredHandling.NON_REQUIRED
+            customAnalyzer(StripNotAllowedCharactersAnalyzerModule)
+            customAnalyzer(ContextualSerializationTypeAnalyzerModule)
+            customAnalyzer(FixSealedClassInheritanceModule)
+            customGenerator(FixSealedClassInheritanceModule)
+            customGenerator(FixJsonCustomParameters)
+            overwrite(SchemaGenerator.TypeOverwrites.KotlinUuid())
+            overwrite(SchemaGenerator.TypeOverwrites.File())
+            overwrite(SchemaGenerator.TypeOverwrites.Instant())
+            overwrite(CustomTypeOverrides.KotlinxInstant())
+            overwrite(CustomTypeOverrides.JsonArray())
+            overwrite(CustomTypeOverrides.JsonObject())
+            overwrite(CustomTypeOverrides.JsonElement())
+            overwrite(CustomTypeOverrides.SdMap())
+            overwrite(CustomTypeOverrides.QuickFixPolymorphic())
+        }
+        val reflectionGenerator = SchemaGenerator.reflection {
+            explicitNullTypes = true
+            optionals = RequiredHandling.NON_REQUIRED
+            customGenerator(FixJsonCustomParameters)
+            overwrite(SchemaGenerator.TypeOverwrites.KotlinUuid())
+            overwrite(SchemaGenerator.TypeOverwrites.File())
+            overwrite(SchemaGenerator.TypeOverwrites.Instant())
+            overwrite(CustomTypeOverrides.KotlinxInstant())
+            overwrite(CustomTypeOverrides.JsonArray())
+            overwrite(CustomTypeOverrides.JsonObject())
+            overwrite(CustomTypeOverrides.JsonElement())
+            overwrite(CustomTypeOverrides.SdMap())
+        }
+
+        fun InitialTypeData.schemaName() =
+            when (this) {
+                is InitialKTypeData -> "${this.type} (KType)"
+                is InitialSerialDescriptorTypeData -> "${this.type.serialName} (Serialname)"
+                else -> error("Unknown data type $this")
+            }
+
+        return { type ->
+            runCatching {
+                kotlinxGenerator.invoke(type)
+            }.recoverCatching {
+                logger.debug { "Failed kotlinx schema generation, trying reflection schema generation for: \"${type.schemaName()}\", due to: \"${it.message}\"." }
+                reflectionGenerator.invoke(type)
+            }.getOrThrow()
+        }
+    }
+}
+
+private fun TypeDescriptor.typeName(): String = when (this) {
+    is SwaggerTypeDescriptor -> "${schema.name} ${schema.type} (SwaggerType)"
+    is KTypeDescriptor -> type.simpleName + "<" + type.arguments.joinToString { it.type?.simpleName.toString() } + "> (KType)"
+    is SerialTypeDescriptor -> "${descriptor.serialName} (SerialType)"
+    is AnyOfTypeDescriptor -> "Any of ${types.map { it.typeName() }} (AnyOfType)"
+    is ArrayTypeDescriptor -> "Array of ${type.typeName()} (ArrayType)"
+    is EmptyTypeDescriptor -> "Empty Type (EmptyType)"
+    is RefTypeDescriptor -> "$schemaId (RefType)"
 }
 
 private fun Instant.roundToSecond(): Instant =
@@ -289,6 +341,44 @@ private object FixJsonCustomParameters : SwaggerSchemaGenerationModule {
         generated.required?.removeIf { it.equals("customParameters") }
         return generated
     }
+}
+
+
+private object StripNotAllowedCharactersAnalyzerModule : SerializationTypeAnalyzerModule {
+
+    val notAllowedChars = Regex("/")
+
+    override fun applies(descriptor: SerialDescriptor): Boolean =
+        notAllowedChars.find(descriptor.serialName) != null
+
+    override fun analyze(context: SerializationTypeAnalyzerModule.Context): WrappedTypeData {
+        val newSerialName = context.descriptor.serialName.replace(notAllowedChars, ".")
+        val result = context.analyze(object : SerialDescriptor {
+            override val serialName: String
+                get() = newSerialName
+            override val kind: SerialKind
+                get() = context.descriptor.kind
+            override val elementsCount: Int
+                get() = context.descriptor.elementsCount
+
+            override fun getElementName(index: Int): String =
+                context.descriptor.getElementName(index)
+
+            override fun getElementIndex(name: String): Int =
+                context.descriptor.getElementIndex(name)
+
+            override fun getElementAnnotations(index: Int): List<Annotation> =
+                context.descriptor.getElementAnnotations(index)
+
+            override fun getElementDescriptor(index: Int): SerialDescriptor =
+                context.descriptor.getElementDescriptor(index)
+
+            override fun isElementOptional(index: Int): Boolean =
+                context.descriptor.isElementOptional(index)
+        })
+        return result
+    }
+
 }
 
 

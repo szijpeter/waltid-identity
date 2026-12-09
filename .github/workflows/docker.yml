@@ -3,19 +3,20 @@ name: Build and/or push docker (reusable workflow)
 on:
   workflow_call:
     inputs:
-      images:
-        description: "The json array specifying image data (built with prepare-docker workflow)"
-        required: true
-        type: string
       version:
         description: "release version"
         required: true
         type: string
-      tags:
-        description: 'JSON array of desired tags, e.g. ["stable"]'
+      checkout-refs:
+        description: "Exact commits to check out, as a JSON object of unified, identity, enterprise and enterprise_license SHAs (defaults to the branch with main fallback)"
         required: false
         type: string
-        default: '["dev"]'
+        default: ''
+      tags:
+        description: 'JSON array of extra tags to apply, e.g. ["stable", "latest"]. The version tag is always applied.'
+        required: false
+        type: string
+        default: '[]'
       publish:
         description: "Specifies whether to publish the images (defaults to false)"
         required: false
@@ -28,24 +29,34 @@ on:
         default: false
 
 jobs:
+  docker-matrix:
+    uses: ./.github/workflows/load-json.yml
+    with:
+      jsonpath: ".github/workflows/data/docker-matrix.json"
+
   docker:
     runs-on: ubuntu-latest
+    # Multi-arch Node/Alpine builds can deadlock under QEMU and otherwise sit until
+    # the 6h default job timeout. Successful images here finish in well under 15m.
+    timeout-minutes: 40
+    needs: docker-matrix
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.images) }}
+        include: ${{ fromJSON(needs.docker-matrix.outputs.json) }}
     steps:
       - run: |
           echo "${{ matrix.image }}::: ${{ inputs.tag }} / ${{ inputs.version }}"
 
       - name: Checkout all repos with ref fallback
-        uses: walt-id/waltid-identity/.github/actions/checkout-repos@29f904ce0de831e02fe64507ebe284b02e66b50e
+        uses: walt-id/waltid-identity/.github/actions/checkout-repos@d689d1e773d6918cc42299b3cf9563a9ebce3ca0
         with:
           token: ${{ secrets.GH_ACCESS_TOKEN }}
+          resolved-refs: ${{ inputs.checkout-refs }}
 
       - name: Set up Docker
         if: ${{ inputs.artifact }}
-        uses: docker/setup-docker-action@v4
+        uses: docker/setup-docker-action@v5
         with:
           daemon-config: |
             {
@@ -56,23 +67,23 @@ jobs:
             }
       - name: Login to Docker Hub
         if: ${{ inputs.publish }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Generate Docker tags
         id: tags
         run: |
-          TAGS="waltid/${{ matrix.image }}:${{ inputs.version }}, waltid/${{ matrix.image }}:latest"
+          TAGS="waltid/${{ matrix.image }}:${{ inputs.version }}"
           for tag in $(echo '${{ inputs.tags }}' | jq -r '.[]'); do
             TAGS="$TAGS, waltid/${{ matrix.image }}:$tag"
           done
           echo "tags=$TAGS" >> $GITHUB_OUTPUT
       - name: Build and push Docker images (${{ matrix.image }})
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           platforms: linux/amd64,linux/arm64
           push: ${{ inputs.publish }}
@@ -89,7 +100,7 @@ jobs:
         continue-on-error: false
       - name: Upload artifact
         if: ${{ inputs.artifact }}
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.image }}
           path: ${{ runner.temp }}/${{ matrix.image }}.tar.gz

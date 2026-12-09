@@ -1,5 +1,7 @@
 package id.walt.oid4vc
 
+import id.walt.credentials.issuance.issuanceDataFunctions
+import id.walt.credentials.issuance.issuanceTemplateContext
 import cbor.Cbor
 import id.walt.crypto.keys.Key
 import id.walt.crypto.keys.jwk.JWKKey
@@ -34,12 +36,14 @@ import id.walt.sdjwt.SDJwtVC.Companion.SD_JWT_VC_TYPE_HEADER
 import id.walt.sdjwt.SDJwtVC.Companion.defaultPayloadProperties
 import id.walt.sdjwt.SDMap
 import id.walt.sdjwt.SDPayload
+import id.walt.w3c.CredentialBuilder
+import id.walt.w3c.CredentialBuilderType
 import id.walt.w3c.issuance.Issuer.getKidHeader
-import id.walt.w3c.issuance.Issuer.mergingJwtIssue
-import id.walt.w3c.issuance.Issuer.mergingSdJwtIssue
-import id.walt.w3c.issuance.dataFunctions
-import id.walt.w3c.utils.CredentialDataMergeUtils.mergeSDJwtVCPayloadWithMapping
+import id.walt.credentials.issuance.MergingIssuer.mergingJwtIssue
+import id.walt.credentials.issuance.MergingIssuer.mergingSdJwtIssue
+import id.walt.credentials.issuance.CredentialDataMergeUtils.mergeSDJwtVCPayloadWithMapping
 import id.walt.w3c.utils.VCFormat
+import id.walt.w3c.vc.vcs.applyIssuedV2Context
 import id.walt.w3c.vc.vcs.W3CVC
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.client.call.*
@@ -430,7 +434,7 @@ object OpenID4VCI {
                         put("scope", "openid")
                         when (responseType) {
                             ResponseType.VpToken -> put("presentation_definition", presentationDefinition!!.toJSON())
-                            else -> null
+                            else -> {}
                         }
                     }
                 )
@@ -512,7 +516,8 @@ object OpenID4VCI {
         baseUrl: String,
         credentialSupported: Map<String, CredentialSupported>? = null,
         version: OpenID4VCIVersion,
-        customParameters: Map<String, JsonElement>? = emptyMap()
+        customParameters: Map<String, JsonElement>? = emptyMap(),
+        issuerDisplay: List<DisplayProperties>? = null
     ): OpenIDProviderMetadata {
 
         return when (version) {
@@ -537,6 +542,7 @@ object OpenID4VCI {
                 idTokenSigningAlgValuesSupported = setOf("ES256"), // (EBSI) https://openid.net/specs/openid-connect-self-issued-v2-1_0.html#name-self-issued-openid-provider-
                 codeChallengeMethodsSupported = listOf("S256"),
                 credentialConfigurationsSupported = credentialSupported,
+                display = issuerDisplay,
                 customParameters = customParameters!!
             )
 
@@ -565,6 +571,7 @@ object OpenID4VCI {
                 }?.mapValues { (_, credential) ->
                     credential.copy(types = credential.credentialDefinition?.type, credentialDefinition = null)
                 },
+                display = issuerDisplay,
                 customParameters = customParameters!!
             )
 
@@ -582,6 +589,7 @@ object OpenID4VCI {
                 ),
                 codeChallengeMethodsSupported = listOf("S256"),
                 credentialConfigurationsSupported = credentialSupported,
+                display = issuerDisplay,
                 customParameters = customParameters!!,
 //                authorizationServers = setOf(baseUrl),
                 nonceEndpoint = "$baseUrl/nonce",
@@ -722,33 +730,10 @@ object OpenID4VCI {
             if (!it.isNullOrEmpty() && DidUtils.isDidUrl(it)) it.substringBefore("#") else null
         }
 
-        val credentialPayload = sdJwtCredentialClaims?.let { extra ->
-            JsonObject(credentialData.toMutableMap().apply {
-                extra.forEach { (k, v) -> put(k, v) }
-            })
-        } ?: credentialData
-
-        val sdPayload = SDPayload.createSDPayload(
-            fullPayload = credentialPayload.mergeSDJwtVCPayloadWithMapping(
-                mapping = dataMapping ?: JsonObject(emptyMap()),
-                context = mapOf(
-                    "subjectDid" to holderDid,
-                    "issuerDid" to issuerId,
-                    "display" to Json.encodeToJsonElement(display ?: emptyList()).jsonArray,
-                ).filterValues {
-                    when (it) {
-                        is JsonElement -> it !is JsonNull && (it !is JsonObject || it.jsonObject.isNotEmpty()) && (it !is JsonArray || it.jsonArray.isNotEmpty())
-                        else -> it.toString().isNotEmpty()
-                    }
-                }.mapValues { (_, value) ->
-                    when (value) {
-                        is JsonElement -> value
-                        else -> JsonPrimitive(value.toString())
-                    }
-                },
-                data = dataFunctions
-            ),
-            disclosureMap = selectiveDisclosure ?: SDMap(mapOf())
+        val mappedCredentialData = credentialData.mergeSDJwtVCPayloadWithMapping(
+            mapping = dataMapping ?: JsonObject(emptyMap()),
+            context = issuanceTemplateContext(issuerId = issuerId, subjectDid = holderDid, display = Json.encodeToJsonElement(display ?: emptyList()).jsonArray),
+            data = issuanceDataFunctions()
         )
 
         val holderKeyJson = holderKey.exportJWKObject().plus(
@@ -775,9 +760,11 @@ object OpenID4VCI {
         }
 
 
-        val undisclosedPayload = sdPayload.undisclosedPayload.plus(defaultPayloadProperties).let { JsonObject(it) }
-
-        val fullPayload = sdPayload.fullPayload.plus(defaultPayloadProperties).let { JsonObject(it) }
+        val alwaysDisclosedOverrides = defaultPayloadProperties.plus(sdJwtCredentialClaims ?: emptyMap())
+        val sdPayload = SDPayload.createSDPayload(
+            fullPayload = JsonObject(mappedCredentialData + alwaysDisclosedOverrides),
+            disclosureMap = SDJwtVC.effectiveDisclosureMap(selectiveDisclosure, alwaysDisclosedOverrides.keys)
+        )
 
         val issuerDid = if (DidUtils.isDidUrl(issuerId)) issuerId else null
 
@@ -788,20 +775,15 @@ object OpenID4VCI {
             mapOf(JWTClaims.Header.x5c to JsonArray(it.map { cert -> cert.toJsonElement() }))
         } ?: mapOf())
 
-        val finalSdPayload = SDPayload.createSDPayload(
-            fullPayload = fullPayload,
-            undisclosedPayload = undisclosedPayload
-        )
-
         val jwt = issuerKey.signJws(
-            plaintext = finalSdPayload.undisclosedPayload.toString().encodeToByteArray(),
+            plaintext = sdPayload.undisclosedPayload.toString().encodeToByteArray(),
             headers = headers.mapValues { it.value.toJsonElement() }
         )
 
         val sdJwtVC = SDJwtVC(
             sdJwt = SDJwt.createFromSignedJwt(
                 signedJwt = jwt,
-                sdPayload = finalSdPayload
+                sdPayload = sdPayload
             )
         )
 
@@ -818,6 +800,7 @@ object OpenID4VCI {
         x5Chain: List<String>? = null,
         display: List<DisplayProperties>? = null,
         credentialStatus: JsonElement? = null,
+        w3cVersion: String? = null
     ): String {
         val proofHeader = credentialRequest.proof?.jwt?.let { JwtUtils.parseJWTHeader(it) }
             ?: throw CredentialError(
@@ -840,23 +823,37 @@ object OpenID4VCI {
         } ?: credentialData
 
         return W3CVC(vcPayload).let { vc ->
-            val context = mapOf(
-                "subjectDid" to holderDid,
-                "issuerDid" to issuerId,
-                "display" to Json.encodeToJsonElement(display ?: emptyList()).jsonArray,
-            ).filterValues {
-                when (it) {
-                    is JsonElement -> it !is JsonNull && (it !is JsonObject || it.jsonObject.isNotEmpty()) && (it !is JsonArray || it.jsonArray.isNotEmpty())
-                    else -> it != null && it.toString().isNotEmpty()
-                }
-            }.mapValues { (_, value) ->
-                when (value) {
-                    is JsonElement -> value
-                    else -> JsonPrimitive(value.toString())
-                }
+            val builderType = w3cVersion?.let { version ->
+                val serialNameMap = mapOf(
+                    "W3CV11" to CredentialBuilderType.W3CV11CredentialBuilder,
+                    "W3CV2" to CredentialBuilderType.W3CV2CredentialBuilder,
+                )
+                CredentialBuilderType.entries.firstOrNull { it.name == version }
+                    ?: serialNameMap[version]
+                    ?: CredentialBuilderType.entries.firstOrNull {
+                        it.name.equals(version, ignoreCase = true)
+                    }
+                    ?: serialNameMap.entries.firstOrNull {
+                        it.key.equals(version, ignoreCase = true)
+                    }?.value
+                    ?: throw CredentialError(
+                        credentialRequest = credentialRequest,
+                        errorCode = CredentialErrorCode.unsupported_credential_type,
+                        message = "Unsupported w3cVersion: '$version'. Supported values: ${
+                            (CredentialBuilderType.entries.map { it.name } + serialNameMap.keys).joinToString { "'$it'" }
+                        }"
+                    )
+            }
+            val w3cVc = when (builderType) {
+                CredentialBuilderType.W3CV2CredentialBuilder -> W3CVC(vc.toMutableMap().applyIssuedV2Context())
+                else -> builderType?.let {
+                    val builder = CredentialBuilder(it)
+                    builder.useCredentialSubject(vcPayload)
+                    builder.buildW3C()
+                } ?: vc
             }
             when (selectiveDisclosure.isNullOrEmpty()) {
-                true -> vc.mergingJwtIssue(
+                true -> w3cVc.mergingJwtIssue(
                     issuerKey = issuerKey,
                     issuerId = issuerId,
                     subjectDid = holderDid ?: "",
@@ -864,10 +861,9 @@ object OpenID4VCI {
                     additionalJwtHeader = additionalJwtHeaders,
                     display = Json.encodeToJsonElement(display ?: emptyList()).jsonArray,
                     additionalJwtOptions = emptyMap(),
-                    context = context
                 )
 
-                else -> vc.mergingSdJwtIssue(
+                else -> w3cVc.mergingSdJwtIssue(
                     issuerKey = issuerKey,
                     issuerId = issuerId,
                     subjectDid = holderDid ?: "",
@@ -876,7 +872,11 @@ object OpenID4VCI {
                     additionalJwtOptions = emptyMap(),
                     display = Json.encodeToJsonElement(display ?: emptyList()).jsonArray,
                     disclosureMap = selectiveDisclosure,
-                    context = context
+                    type = when (builderType) {
+                        CredentialBuilderType.W3CV11CredentialBuilder -> "JWT"
+                        CredentialBuilderType.W3CV2CredentialBuilder -> SD_JWT_VC_TYPE_HEADER
+                        else -> "JWT"
+                    }
                 )
             }
         }

@@ -3,12 +3,11 @@ plugins {
     id("io.ktor.plugin")
     application
     id("com.github.gmazzo.buildconfig")
+    id("waltid.licensee")
 }
 
-val catalogs = extensions.getByType<VersionCatalogsExtension>()
-val identityLibs = catalogs.named("identityLibs")
-val ktorVersion = identityLibs.findVersion("ktor").get().requiredVersion
-val kotlinLoggingVersion = identityLibs.findVersion("kotlinlogging").get().requiredVersion
+val ktorVersion = project.identityCatalog.findVersion("ktor").get().requiredVersion
+val kotlinLoggingVersion = project.identityCatalog.findVersion("kotlinlogging").get().requiredVersion
 
 // Common Ktor Dependencies (if all services use these)
 dependencies {
@@ -47,7 +46,7 @@ tasks.withType<Test> {
 
     // Use the following condition to optionally run the integration tests:
     // > gradle build -PrunIntegrationTests
-    if (!project.hasProperty("runIntegrationTests")) {
+    if (!providers.gradleProperty("runIntegrationTests").isPresent) {
         exclude("id/walt/test/integration/**")
     }
 }

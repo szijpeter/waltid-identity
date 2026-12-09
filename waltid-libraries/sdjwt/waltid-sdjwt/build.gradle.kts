@@ -7,7 +7,7 @@ plugins {
 group = "id.walt.sdjwt"
 
 kotlin {
-    js(IR) {
+    js {
         compilerOptions {
             target.set("es2015")
         }
@@ -15,31 +15,35 @@ kotlin {
 
     sourceSets {
         commonMain.dependencies {
-            implementation("dev.whyoleg.cryptography:cryptography-random:0.5.0")
+            implementation(identityLibs.whyoleg.cryptography.random)
             implementation(identityLibs.kotlinx.serialization.json)
             implementation(identityLibs.kotlinx.coroutines.core)
             implementation(identityLibs.kotlinx.datetime)
             implementation(identityLibs.kotlincrypto.hash.sha2)
             implementation(identityLibs.kotlincrypto.random)
-            implementation("com.soywiz:korlibs-encoding:6.0.0")
+            implementation(identityLibs.korlibs.encoding)
             implementation(identityLibs.oshai.kotlinlogging)
+            implementation(identityLibs.optimumcode.jsonschemavalidator)
+            api(project(":waltid-libraries:crypto:waltid-crypto"))
+            api(project(":waltid-libraries:crypto:waltid-crypto2"))
+            api(project(":waltid-libraries:crypto:waltid-jose"))
         }
+        commonTest.get().kotlin.srcDir("src/typeMetadataTestFixtures/kotlin")
         commonTest.dependencies {
             implementation(kotlin("test"))
+            implementation(identityLibs.kotlinx.coroutines.test)
         }
         jvmMain.dependencies {
             implementation(identityLibs.nimbus.jose.jwt)
-            api(project(":waltid-libraries:crypto:waltid-crypto"))
         }
         jvmTest.dependencies {
             implementation(identityLibs.slf4j.simple)
         }
         jsMain.dependencies {
-            implementation(npm("jose", "5.10.0"))
+            implementation(npm("jose", identityLibs.versions.jose.npm.get()))
         }
     }
 
-    applyDefaultHierarchyTemplate()
 }
 
 tasks.named("jsBrowserTest") {

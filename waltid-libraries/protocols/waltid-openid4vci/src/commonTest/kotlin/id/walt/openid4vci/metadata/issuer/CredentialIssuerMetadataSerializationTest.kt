@@ -2,11 +2,14 @@ package id.walt.openid4vci.metadata.issuer
 
 import id.walt.openid4vci.CredentialFormat
 import id.walt.openid4vci.CryptographicBindingMethod
-import id.walt.openid4vci.prooftypes.ProofTypeId
+import id.walt.openid4vci.proofs.ProofType
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonUnquotedLiteral
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
@@ -24,6 +27,53 @@ class CredentialIssuerMetadataSerializationTest {
     private val json = Json {
         encodeDefaults = false
         explicitNulls = false
+    }
+
+    @Test
+    fun `claim paths preserve wildcards array indexes and mdoc integer keys`() {
+        for (path in listOf(
+            """["org.iso.18013.5.1","driving_privileges",null,"vehicle_category_code"]""",
+            """["nationalities",0]""",
+            """["nationalities","0"]""",
+            """["", " "]""",
+            """["namespace","element",-7]""",
+            """["namespace","element",9223372036854775807]""",
+            """["namespace","element",18446744073709551615]""",
+            """["namespace","element",-18446744073709551616]""",
+        )) {
+            val claim = json.decodeFromString<ClaimDescription>("""{"path":$path}""")
+            val encoded = json.parseToJsonElement(json.encodeToString(claim)).jsonObject
+            assertEquals(json.parseToJsonElement(path), encoded["path"])
+            assertEquals(claim.path.map { it.toString() }, encoded.getValue("path").jsonArray.map { it.toString() })
+        }
+    }
+
+    @Test
+    fun `claim path strings that look numeric stay object keys`() {
+        for (path in listOf("""["map","1E+19"]""", """["map","1e2"]""", """["by_code","0"]""", """["map","2.0"]""")) {
+            val claim = json.decodeFromString<ClaimDescription>("""{"path":$path}""")
+            assertEquals(json.parseToJsonElement(path), json.parseToJsonElement(json.encodeToString(claim)).jsonObject.getValue("path"), path)
+            assertTrue(claim.path.last().jsonPrimitive.isString, path)
+        }
+    }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    @Test
+    fun `claim description constructor requires canonical integers`() {
+        assertFailsWith<IllegalArgumentException> {
+            ClaimDescription(listOf(JsonPrimitive("namespace"), JsonPrimitive("map"), JsonUnquotedLiteral("1E+19")))
+        }
+        val claim = ClaimDescription(listOf(JsonPrimitive("namespace"), JsonPrimitive("map"), JsonPrimitive(7)))
+        assertEquals(JsonPrimitive(7), claim.path.last())
+    }
+
+    @Test
+    fun `claim paths reject invalid components`() {
+        for (path in listOf("[]", "[true]", "[1.5]", "[1e2]", "[1E+19]", "[2.0]", "[{}]", "[[]]")) {
+            assertFailsWith<IllegalArgumentException>(path) {
+                json.decodeFromString<ClaimDescription>("""{"path":$path}""")
+            }
+        }
     }
 
     // 1) Required fields: credential_issuer, credential_endpoint, credential_configurations_supported
@@ -215,15 +265,15 @@ class CredentialIssuerMetadataSerializationTest {
                 CryptographicBindingMethod.Jwk,
             ),
             proofTypesSupported = mapOf(
-                ProofTypeId.JWT.value to
-                    ProofType(proofSigningAlgValuesSupported = setOf("ES256")),
+                ProofType.JWT.value to
+                    ProofTypeMetadata(proofSigningAlgValuesSupported = setOf("ES256")),
             ),
             credentialMetadata = CredentialMetadata(
                 display = listOf(
                     CredentialDisplay(name = "University Credential", locale = "en-US"),
                 ),
                 claims = listOf(
-                    ClaimDescription(path = listOf("credentialSubject", "given_name")),
+                    ClaimDescription(path = listOf(JsonPrimitive("credentialSubject"), JsonPrimitive("given_name"))),
                 ),
             ),
         )
@@ -238,16 +288,16 @@ class CredentialIssuerMetadataSerializationTest {
                 CryptographicBindingMethod.CoseKey,
             ),
             proofTypesSupported = mapOf(
-                ProofTypeId.JWT.value to
-                    ProofType(proofSigningAlgValuesSupported = setOf("ES256")),
+                ProofType.JWT.value to
+                    ProofTypeMetadata(proofSigningAlgValuesSupported = setOf("ES256")),
             ),
             credentialMetadata = CredentialMetadata(
                 display = listOf(
                     CredentialDisplay(name = "Mobile Driving License", locale = "en-US"),
                 ),
                 claims = listOf(
-                    ClaimDescription(path = listOf("org.iso.18013.5.1", "given_name")),
-                    ClaimDescription(path = listOf("org.iso.18013.5.1", "family_name")),
+                    ClaimDescription(path = listOf(JsonPrimitive("org.iso.18013.5.1"), JsonPrimitive("given_name"))),
+                    ClaimDescription(path = listOf(JsonPrimitive("org.iso.18013.5.1"), JsonPrimitive("family_name"))),
                 ),
             ),
         )
@@ -258,8 +308,8 @@ class CredentialIssuerMetadataSerializationTest {
                 CryptographicBindingMethod.Jwk,
             ),
             proofTypesSupported = mapOf(
-                ProofTypeId.JWT.value to
-                    ProofType(
+                ProofType.JWT.value to
+                    ProofTypeMetadata(
                         proofSigningAlgValuesSupported = setOf("ES256"),
                         keyAttestationsRequired = KeyAttestationsRequired(
                             keyStorage = setOf("iso_18045_moderate"),
@@ -319,7 +369,7 @@ class CredentialIssuerMetadataSerializationTest {
                 ?.content,
         )
         assertEquals(
-            "jwt",
+            ProofType.JWT.value,
             jwtConfig?.get("proof_types_supported")
                 ?.jsonObject
                 ?.keys
@@ -397,7 +447,7 @@ class CredentialIssuerMetadataSerializationTest {
             "iso_18045_moderate",
             sdConfig?.get("proof_types_supported")
                 ?.jsonObject
-                ?.get("jwt")
+                ?.get(ProofType.JWT.value)
                 ?.jsonObject
                 ?.get("key_attestations_required")
                 ?.jsonObject
@@ -407,6 +457,44 @@ class CredentialIssuerMetadataSerializationTest {
                 ?.jsonPrimitive
                 ?.content,
         )
+    }
+
+    @Test
+    fun `decodes mdoc signing algorithms as numeric cose identifiers`() {
+        val numeric = json.decodeFromString<CredentialConfiguration>(
+            """
+            {
+              "format": "mso_mdoc",
+              "credential_signing_alg_values_supported": [-7]
+            }
+            """.trimIndent(),
+        )
+        assertEquals(
+            setOf(SigningAlgId.CoseValue(-7)),
+            numeric.credentialSigningAlgValuesSupported,
+        )
+
+        assertFailsWith<IllegalArgumentException> {
+            json.decodeFromString<CredentialConfiguration>(
+                """
+                {
+                  "format": "mso_mdoc",
+                  "credential_signing_alg_values_supported": ["ES256"]
+                }
+                """.trimIndent(),
+            )
+        }
+
+        assertFailsWith<IllegalArgumentException> {
+            json.decodeFromString<CredentialConfiguration>(
+                """
+                {
+                  "format": "mso_mdoc",
+                  "credential_signing_alg_values_supported": ["UNKNOWN"]
+                }
+                """.trimIndent(),
+            )
+        }
     }
 
     // 8) null collections should be omitted

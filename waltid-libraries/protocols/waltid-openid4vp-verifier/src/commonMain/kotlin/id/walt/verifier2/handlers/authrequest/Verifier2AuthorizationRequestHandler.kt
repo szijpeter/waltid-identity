@@ -6,6 +6,7 @@ import id.walt.verifier.openid.models.openid.OpenID4VPResponseMode
 import id.walt.verifier2.data.DcApiAnnexCFlowSetup
 import id.walt.verifier2.data.SessionEvent
 import id.walt.verifier2.data.Verification2Session
+import id.walt.verifier2.handlers.sessioncreation.withoutPreRegisteredInBandMetadata
 import io.ktor.http.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
@@ -65,11 +66,17 @@ object Verifier2AuthorizationRequestHandler {
         verificationSession: Verification2Session,
         updateSessionCallback: suspend (session: Verification2Session, event: SessionEvent, block: Verification2Session.() -> Unit) -> Unit
     ): AuthorizationRequestResponseFormat {
+        require(!verificationSession.setup.core.encryptedRequest) {
+            "Encrypted Request Objects require request_uri_method=post with wallet encryption metadata"
+        }
         suspend fun Verification2Session.updateSession(event: SessionEvent, block: Verification2Session.() -> Unit) =
             updateSessionCallback.invoke(this, event, block)
 
+        verificationSession.requireAvailable()
         verificationSession.updateSession(SessionEvent.authorization_request_requested) {
-            status = Verification2Session.VerificationSessionStatus.IN_USE
+            if (needsInUseTransition) {
+                status = Verification2Session.VerificationSessionStatus.IN_USE
+            }
         }
 
         val isAnnexC = verificationSession.setup is DcApiAnnexCFlowSetup
@@ -89,7 +96,9 @@ object Verifier2AuthorizationRequestHandler {
 
             isDcApi && !isSigned -> dcApiWrapper(
                 "openid4vp-v1-unsigned",
-                Json.encodeToJsonElement(verificationSession.authorizationRequest).jsonObject
+                Json.encodeToJsonElement(
+                    verificationSession.authorizationRequest.withoutPreRegisteredInBandMetadata(),
+                ).jsonObject
             )
 
 
@@ -98,7 +107,9 @@ object Verifier2AuthorizationRequestHandler {
                 JWTStringResponse(jwt = verificationSession.signedAuthorizationRequestJwt)
 
             // Unsigned
-            else -> RawAuthorizationRequestResponse(authorizationRequest = verificationSession.authorizationRequest)
+            else -> RawAuthorizationRequestResponse(
+                authorizationRequest = verificationSession.authorizationRequest.withoutPreRegisteredInBandMetadata(),
+            )
         }
     }
 }

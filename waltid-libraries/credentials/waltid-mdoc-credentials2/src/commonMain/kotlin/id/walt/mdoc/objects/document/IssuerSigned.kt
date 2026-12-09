@@ -1,25 +1,32 @@
+@file:OptIn(ExperimentalSerializationApi::class)
+
 package id.walt.mdoc.objects.document
 
+import kotlinx.serialization.decodeFromByteArray
+import id.walt.cose.decodeTaggedCbor
+import id.walt.certificate.x509.X509CertificateUtil
+import id.walt.cose.CoseHeaders
 import id.walt.cose.CoseSign1
+import id.walt.cose.coseCompliantCbor
 import id.walt.crypto.keys.Key
 import id.walt.crypto.keys.jwk.JWKKey
-import id.walt.crypto.utils.JsonUtils.toSerializedJsonElement
+import id.walt.crypto2.CryptoRuntime
+import id.walt.crypto2.providers.cryptography.defaultSoftwareKeyProviders
 import id.walt.mdoc.objects.MdocsCborSerializer
 import id.walt.mdoc.objects.elements.IssuerSignedItem
 import id.walt.mdoc.objects.elements.IssuerSignedList
 import id.walt.mdoc.objects.elements.NamespacedIssuerSignedListSerializer
 import id.walt.mdoc.objects.mso.MobileSecurityObject
 import io.github.oshai.kotlinlogging.KotlinLogging
-import kotlinx.serialization.Contextual
-import kotlinx.serialization.KSerializer
-import kotlinx.serialization.SerialName
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
+import kotlinx.io.bytestring.ByteString
+import kotlinx.serialization.*
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.putJsonObject
 import kotlin.io.encoding.Base64
+import id.walt.crypto2.keys.Key as Crypto2Key
+import kotlinx.serialization.ExperimentalSerializationApi
 
 /**
  * Represents the `IssuerSigned` structure within a `Document`, containing data elements attested to
@@ -56,7 +63,9 @@ data class IssuerSigned private constructor(
      * @throws Exception if the payload cannot be decoded.
      */
     fun decodeMobileSecurityObject() = runCatching {
-        issuerAuth.decodeIsoPayload<MobileSecurityObject>()
+        val encoded = decodeTaggedCbor(requireNotNull(issuerAuth.payload) { "MSO payload is missing" })
+        require(encoded.isNotEmpty() && (encoded[0].toInt() and 0xff) shr 5 == 5) { "MSO must be a CBOR map" }
+        coseCompliantCbor.decodeFromByteArray<MobileSecurityObject>(encoded)
     }.getOrElse { ex ->
         log.trace(ex) { "Unable to parse MSO with decodeMobileSecurityObject(), MSO is: ${issuerAuth.payload?.toHexString()}" }
         throw IllegalArgumentException("Unable to parse MSO (mobile security object) of IssuerSigned: ${ex.message}", ex)
@@ -78,11 +87,10 @@ data class IssuerSigned private constructor(
                 issuerSignedList.entries.forEach { wrappedItem ->
                     val item = wrappedItem.value
 
-                    val serialized: JsonElement = MdocsCborSerializer.lookupSerializer(namespace, item.elementIdentifier)
-                        ?.runCatching {
-                            Json.encodeToJsonElement(this as KSerializer<Any?>, item.elementValue)
-                        }?.getOrElse { println("Error encoding with custom serializer: ${it.stackTraceToString()}"); null }
-                        ?: item.elementValue.toSerializedJsonElement()
+                    // The registry erases serializer types; toJsonElement handles mismatches with its fallback.
+                    val serialized: JsonElement = MdocsCborSerializer.toJsonElement(
+                        namespace, item.elementIdentifier, item.elementValue,
+                    )
 
                     if (serialized != JsonNull)
                         put(item.elementIdentifier, serialized)
@@ -91,14 +99,23 @@ data class IssuerSigned private constructor(
         }
     }
 
+    @Deprecated("Use ParsedIssuerAuthCrypto2")
     data class ParsedIssuerAuth(
         val x5c: List<String>,
         val signerKey: Key,
     )
 
+    data class ParsedIssuerAuthCrypto2(
+        val x5c: List<String>,
+        val signerKey: Crypto2Key,
+    )
+
+    @Deprecated("Use getParsedIssuerAuthCrypto2()")
+    @OptIn(ExperimentalSerializationApi::class)
     suspend fun getParsedIssuerAuth(): ParsedIssuerAuth {
-        val containedX5c = issuerAuth.unprotected.x5chain
-        requireNotNull(containedX5c) { "Missing x5c X509 certificate chain in Mdocs credential" }
+        // Per ISO 18013-5 §9.1.2.4: x5chain SHALL be in the unprotected header.
+        // Readers SHOULD also support x5chain in the protected header (for backwards compat / future).
+        val containedX5c = containedX5c()
 
         val convertedX5c = containedX5c.map { Base64.encode(it.rawBytes) }
 
@@ -110,9 +127,32 @@ data class IssuerSigned private constructor(
         return ParsedIssuerAuth(x5c = convertedX5c, signerKey = signerKey)
     }
 
+    @OptIn(ExperimentalSerializationApi::class)
+    suspend fun getParsedIssuerAuthCrypto2(): ParsedIssuerAuthCrypto2 {
+        val containedX5c = containedX5c()
+        val convertedX5c = containedX5c.map { Base64.encode(it.rawBytes) }
+        val signerCertificate = containedX5c.firstOrNull()
+            ?: throw IllegalArgumentException("Contained x5c X509 certificate chain in Mdocs credentials is empty (no signer element)")
+
+        val cert = X509CertificateUtil.parseCertificateDerEncoded(ByteString(signerCertificate.rawBytes))
+        return ParsedIssuerAuthCrypto2(
+            x5c = convertedX5c,
+            signerKey = cert.restoreSubjectPublicKey(crypto2Runtime)
+        )
+    }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    private fun containedX5c() = issuerAuth.unprotected.x5chain
+        ?: runCatching {
+            // Fall back to protected header if unprotected has no x5chain
+            coseCompliantCbor.decodeFromByteArray<CoseHeaders>(issuerAuth.protected).x5chain
+        }.getOrNull()
+        ?: throw IllegalArgumentException("Missing x5c X509 certificate chain in Mdocs credential")
+
 
     companion object {
-        val log = KotlinLogging.logger {  }
+        val log = KotlinLogging.logger { }
+        private val crypto2Runtime = CryptoRuntime(defaultSoftwareKeyProviders())
 
         /**
          * The primary factory method for creating an [IssuerSigned] instance.
@@ -132,5 +172,14 @@ data class IssuerSigned private constructor(
             }.toMap(),
             issuerAuth = issuerAuth
         )
+
+        /**
+         * Creates an [IssuerSigned] using existing namespace wrappers so received
+         * `IssuerSignedItemBytes` survive selective disclosure without re-encoding.
+         */
+        fun fromIssuerSignedLists(
+            namespaces: Map<String, IssuerSignedList>,
+            issuerAuth: CoseSign1,
+        ): IssuerSigned = IssuerSigned(namespaces = namespaces, issuerAuth = issuerAuth)
     }
 }

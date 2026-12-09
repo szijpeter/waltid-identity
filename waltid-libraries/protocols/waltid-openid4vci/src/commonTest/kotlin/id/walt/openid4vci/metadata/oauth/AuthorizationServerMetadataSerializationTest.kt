@@ -20,6 +20,55 @@ class AuthorizationServerMetadataSerializationTest {
     private val json = Json
 
     @Test
+    fun `pre-authorized-only metadata may omit response types without inventing authorization support`() {
+        // OID4VCI 1.0 section 12.2.4 explicitly permits this RFC 8414 exception.
+        val payload = """{"issuer":"https://issuer.example","token_endpoint":"https://issuer.example/token",
+            "grant_types_supported":["urn:ietf:params:oauth:grant-type:pre-authorized_code"],
+            "token_endpoint_auth_methods_supported":["none"],"pre-authorized_grant_anonymous_access_supported":true}"""
+        val metadata = json.decodeFromString<AuthorizationServerMetadata>(payload)
+        assertTrue(metadata.responseTypesSupported.isEmpty())
+        assertEquals(null, metadata.authorizationEndpoint)
+        val output = json.parseToJsonElement(json.encodeToString(metadata)).jsonObject
+        assertFalse("response_types_supported" in output)
+        assertFalse("authorization_endpoint" in output)
+        assertEquals(JsonArray(listOf(JsonPrimitive("urn:ietf:params:oauth:grant-type:pre-authorized_code"))), output["grant_types_supported"])
+        assertFailsWith<IllegalArgumentException> {
+            metadata.copy(grantTypesSupported = setOf(GrantType.PreAuthorizedCode.value, GrantType.AuthorizationCode.value),
+                authorizationEndpoint = "https://issuer.example/authorize")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            json.decodeFromString<AuthorizationServerMetadata>(JsonObject(output +
+                ("response_types_supported" to JsonArray(emptyList()))).toString())
+        }
+    }
+
+    @Test
+    fun `omitted response types remain invalid for default mixed or other grants`() {
+        val base = json.parseToJsonElement("""{"issuer":"https://issuer.example",
+            "authorization_endpoint":"https://issuer.example/authorize","token_endpoint":"https://issuer.example/token"}""").jsonObject
+        val grantSets = listOf(null, listOf("authorization_code"), listOf("client_credentials"),
+            listOf("urn:ietf:params:oauth:grant-type:pre-authorized_code", "authorization_code"))
+        for (grants in grantSets) {
+            val payload = if (grants == null) base else JsonObject(base +
+                ("grant_types_supported" to JsonArray(grants.map(::JsonPrimitive))))
+            assertFailsWith<IllegalStateException> { json.decodeFromString<AuthorizationServerMetadata>(payload.toString()) }
+        }
+    }
+
+    @Test
+    fun `signed metadata is an optional standard field and round trips`() {
+        val unsigned = AuthorizationServerMetadata.fromBaseUrl("https://as.example")
+        assertFalse("signed_metadata" in json.encodeToJsonElement(AuthorizationServerMetadata.serializer(), unsigned).jsonObject)
+        val signed = unsigned.copy(signedMetadata = "header.payload.signature")
+        val encoded = json.encodeToString(signed)
+        assertEquals(JsonPrimitive("header.payload.signature"), json.parseToJsonElement(encoded).jsonObject["signed_metadata"])
+        assertEquals(signed, json.decodeFromString<AuthorizationServerMetadata>(encoded))
+        assertFailsWith<IllegalArgumentException> {
+            unsigned.copy(customParameters = mapOf("signed_metadata" to JsonPrimitive("override")))
+        }
+    }
+
+    @Test
     fun `rejects empty collections`() {
         assertFailsWith<IllegalArgumentException> {
             AuthorizationServerMetadata(
@@ -42,6 +91,7 @@ class AuthorizationServerMetadataSerializationTest {
             responseModesSupported = null,
             scopesSupported = null,
             authorizationDetailsTypesSupported = null,
+            authorizationResponseIssParameterSupported = null,
         )
 
         val encoded = json.encodeToString(metadata)
@@ -49,6 +99,30 @@ class AuthorizationServerMetadataSerializationTest {
         assertFalse(encoded.contains("response_modes_supported"))
         assertFalse(encoded.contains("scopes_supported"))
         assertFalse(encoded.contains("authorization_details_types_supported"))
+        assertFalse(encoded.contains("authorization_response_iss_parameter_supported"))
+    }
+
+    @Test
+    fun `serializes and deserializes authorization response issuer support`() {
+        val metadata = AuthorizationServerMetadata(
+            issuer = "https://issuer.example",
+            authorizationEndpoint = "https://issuer.example/authorize",
+            tokenEndpoint = "https://issuer.example/token",
+            responseTypesSupported = setOf(ResponseType.CODE.value),
+            authorizationResponseIssParameterSupported = true,
+        )
+
+        val encoded = json.encodeToString(metadata)
+        val jsonObject = json.parseToJsonElement(encoded).jsonObject
+
+        assertEquals(
+            true,
+            jsonObject["authorization_response_iss_parameter_supported"]?.jsonPrimitive?.booleanOrNull,
+        )
+
+        val decoded = json.decodeFromString<AuthorizationServerMetadata>(encoded)
+        assertEquals(true, decoded.authorizationResponseIssParameterSupported)
+        assertEquals(null, decoded.customParameters)
     }
 
     @Test
@@ -73,6 +147,29 @@ class AuthorizationServerMetadataSerializationTest {
         assertEquals(
             "https://issuer.example/status-list-aggregation",
             decoded.statusListAggregationEndpoint
+        )
+    }
+
+    @Test
+    fun `serializes and deserializes attestation challenge endpoint`() {
+        val metadata = AuthorizationServerMetadata(
+            issuer = "https://issuer.example",
+            authorizationEndpoint = "https://issuer.example/authorize",
+            tokenEndpoint = "https://issuer.example/token",
+            responseTypesSupported = setOf(ResponseType.CODE.value),
+            challengeEndpoint = "https://issuer.example/challenge",
+        )
+
+        val encoded = json.encodeToString(metadata)
+        val jsonObject = json.parseToJsonElement(encoded).jsonObject
+
+        assertEquals(
+            "https://issuer.example/challenge",
+            jsonObject["challenge_endpoint"]?.jsonPrimitive?.content,
+        )
+        assertEquals(
+            "https://issuer.example/challenge",
+            json.decodeFromString<AuthorizationServerMetadata>(encoded).challengeEndpoint,
         )
     }
 

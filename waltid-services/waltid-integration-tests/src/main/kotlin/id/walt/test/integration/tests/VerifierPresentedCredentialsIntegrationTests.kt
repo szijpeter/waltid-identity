@@ -1,4 +1,3 @@
-@file:OptIn(ExperimentalUuidApi::class)
 
 package id.walt.test.integration.tests
 
@@ -8,6 +7,7 @@ import id.walt.crypto.keys.KeyManager
 import id.walt.crypto.keys.KeyType
 import id.walt.crypto.utils.JsonUtils.toJsonElement
 import id.walt.issuer.issuance.IssuanceRequest
+import id.walt.issuer.issuance.openapi.issuerapi.IssuanceExamples
 import id.walt.issuer.issuance.openapi.issuerapi.MdocDocs
 import id.walt.oid4vc.data.ResponseMode
 import id.walt.sdjwt.SDField
@@ -36,7 +36,6 @@ import kotlin.text.isBlank
 import kotlin.text.isNotBlank
 import kotlin.text.toByteArray
 import kotlin.text.trimIndent
-import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
 @TestMethodOrder(OrderAnnotation::class)
@@ -267,16 +266,7 @@ class VerifierPresentedCredentialsIntegrationTests : AbstractIntegrationTest() {
         private val sdJwtVcIssuanceRequest = Json.decodeFromString<IssuanceRequest>(
             """
         {
-            "issuerKey": {
-                "type": "jwk",
-                "jwk": {
-                    "kty": "EC",
-                    "d": "KJ4k3Vcl5Sj9Mfq4rrNXBm2MoPoY3_Ak_PIR_EgsFhQ",
-                    "crv": "P-256",
-                    "x": "G0RINBiF-oQUD3d5DGnegQuXenI29JDaMGoMvioKRBM",
-                    "y": "ed3eFGs2pEtrp7vAZ7BLcbrUtpKkYWAT2JPUQK4lN4E"
-                }
-            },
+            "issuerKey": ${IssuanceExamples.ISSUER_KEY},
             "credentialConfigurationId": "identity_credential_vc+sd-jwt",
             "credentialData": {
                 "given_name": "John",
@@ -310,9 +300,7 @@ class VerifierPresentedCredentialsIntegrationTests : AbstractIntegrationTest() {
                     }
                 }
             },
-            "x5Chain": [
-                "-----BEGIN CERTIFICATE-----\nMIIBeTCCAR8CFHrWgrGl5KdefSvRQhR+aoqdf48+MAoGCCqGSM49BAMCMBcxFTATBgNVBAMMDE1ET0MgUk9PVCBDQTAgFw0yNTA1MTQxNDA4MDlaGA8yMDc1MDUwMjE0MDgwOVowZTELMAkGA1UEBhMCQVQxDzANBgNVBAgMBlZpZW5uYTEPMA0GA1UEBwwGVmllbm5hMRAwDgYDVQQKDAd3YWx0LmlkMRAwDgYDVQQLDAd3YWx0LmlkMRAwDgYDVQQDDAd3YWx0LmlzMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEG0RINBiF+oQUD3d5DGnegQuXenI29JDaMGoMvioKRBN53d4UazakS2unu8BnsEtxutS2kqRhYBPYk9RAriU3gTAKBggqhkjOPQQDAgNIADBFAiAOMwM7hH7q9Di+mT6qCi4LvB+kH8OxMheIrZ2eRPxtDQIhALHzTxwvN8Udt0Z2Cpo8JBihqacfeXkIxVAO8XkxmXhB\n-----END CERTIFICATE-----"
-            ]
+            "x5Chain": ${Json.encodeToString(listOf(IssuanceExamples.ISSUER_CERT))}
         }
     """.trimIndent()
         )

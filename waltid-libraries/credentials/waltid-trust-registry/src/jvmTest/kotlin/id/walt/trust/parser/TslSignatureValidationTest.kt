@@ -1,9 +1,13 @@
 package id.walt.trust.parser
 
+import id.walt.trust.TestCertificates
 import id.walt.trust.model.AuthenticityState
+import id.walt.trust.model.SignatureStatus
 import id.walt.trust.parser.tsl.TslParseConfig
 import id.walt.trust.parser.tsl.TslSignatureValidationException
 import id.walt.trust.parser.tsl.TslXmlParser
+import id.walt.trust.signature.SignatureValidationConfig
+import id.walt.trust.signature.XmlDsigTestSigner
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
@@ -19,6 +23,54 @@ import java.net.http.HttpResponse
  * Network-dependent tests require RUN_NETWORK_TESTS=true environment variable.
  */
 class TslSignatureValidationTest {
+
+    /**
+     * A national list signed the way Germany's BNetzA list is (RSASSA-PSS / MGF1-SHA256, signer
+     * certificate using the id-RSASSA-PSS SPKI OID) must parse and authenticate successfully via
+     * the exact TslXmlParser entry point the trust-registry service uses, both without an
+     * explicit trusted signer (REQUIRE_VALID_SIGNATURE-equivalent) and with the signer pinned as
+     * a trusted anchor (REQUIRE_AUTHENTICATED-equivalent).
+     */
+    @Test
+    fun `parse TSL signed with RSASSA-PSS from a PSS-only certificate`() {
+        val xml = javaClass.classLoader.getResource("sample-tl.xml")?.readText()
+            ?: error("Test resource not found: sample-tl.xml")
+
+        val signer = TestCertificates.createRsaPssSelfSigned()
+        val signedXml = XmlDsigTestSigner.signEnveloped(
+            xml = xml,
+            certificate = signer.certificate,
+            privateKey = signer.keyPair.private,
+            signatureMethodUri = XmlDsigTestSigner.SHA256_RSA_MGF1
+        )
+
+        // Without a pinned trusted signer - equivalent to REQUIRE_VALID_SIGNATURE
+        val unauthenticated = TslXmlParser.parse(
+            signedXml, "rsassa-pss-tsl", config = TslParseConfig(validateSignature = true)
+        )
+        assertEquals(
+            AuthenticityState.INTEGRITY_VERIFIED, unauthenticated.source.assurance.authenticityState,
+            "Details: ${unauthenticated.signatureValidation?.details}"
+        )
+        assertEquals(1, unauthenticated.entities.size)
+
+        // With the signer pinned as a trusted anchor - equivalent to REQUIRE_AUTHENTICATED
+        val authenticated = TslXmlParser.parse(
+            signedXml, "rsassa-pss-tsl-authenticated",
+            config = TslParseConfig(
+                validateSignature = true,
+                signatureConfig = SignatureValidationConfig(
+                    requireTrustedCertificate = true,
+                    trustedAnchors = setOf(signer.certificate)
+                )
+            )
+        )
+        assertEquals(
+            AuthenticityState.AUTHENTICATED, authenticated.source.assurance.authenticityState,
+            "Details: ${authenticated.signatureValidation?.details}"
+        )
+        assertEquals(SignatureStatus.VALID, authenticated.source.assurance.signatureStatus)
+    }
 
     @Test
     @EnabledIfEnvironmentVariable(named = "RUN_NETWORK_TESTS", matches = "true")
@@ -37,19 +89,19 @@ class TslSignatureValidationTest {
         println("  Source ID: ${result.source.sourceId}")
         println("  Territory: ${result.source.territory}")
         println("  Sequence Number: ${result.source.sequenceNumber}")
-        println("  Authenticity: ${result.source.authenticityState}")
+        println("  Authenticity: ${result.source.assurance.authenticityState}")
         println("  Entities: ${result.entities.size}")
         println("  Services: ${result.services.size}")
         println("  Signer: ${result.signerCertificate?.subjectX500Principal}")
 
         // EU LoTL should validate successfully
         assertEquals(
-            AuthenticityState.VALIDATED, result.source.authenticityState,
+            AuthenticityState.INTEGRITY_VERIFIED, result.source.assurance.authenticityState,
             "EU LoTL should have valid signature"
         )
         assertNotNull(result.signatureValidation, "Should have signature validation result")
         assertTrue(result.signatureValidation!!.signatureValid, "Signature should be valid")
-        assertTrue(result.signatureValidation!!.referencesValid, "References should be valid")
+        assertTrue(result.signatureValidation.referencesValid, "References should be valid")
 
         // Note: The EU LoTL is a List of Trusted Lists, not a regular trust list.
         // It contains pointers to member state TLs, not TSPs directly.
@@ -61,7 +113,7 @@ class TslSignatureValidationTest {
     @Test
     @EnabledIfEnvironmentVariable(named = "RUN_NETWORK_TESTS", matches = "true")
     fun `parse German TSL with signature validation`() = runTest {
-        val deTslXml = fetchUrl("https://www.nrca-ds.de/st/TSL-XML.xml")
+        val deTslXml = fetchUrl("https://tl.bundesnetzagentur.de/TL-DE.xml")
 
         if (deTslXml == null) {
             println("Skipping German TSL test - could not fetch")
@@ -69,17 +121,17 @@ class TslSignatureValidationTest {
         }
 
         val config = TslParseConfig(validateSignature = true)
-        val result = TslXmlParser.parse(deTslXml, "de-tsl", "https://www.nrca-ds.de/st/TSL-XML.xml", config)
+        val result = TslXmlParser.parse(deTslXml, "de-tsl", "https://tl.bundesnetzagentur.de/TL-DE.xml", config)
 
         println("German TSL Parse Result:")
         println("  Source ID: ${result.source.sourceId}")
         println("  Territory: ${result.source.territory}")
-        println("  Authenticity: ${result.source.authenticityState}")
+        println("  Authenticity: ${result.source.assurance.authenticityState}")
         println("  Entities: ${result.entities.size}")
         println("  Services: ${result.services.size}")
 
         assertEquals(
-            AuthenticityState.VALIDATED, result.source.authenticityState,
+            AuthenticityState.INTEGRITY_VERIFIED, result.source.assurance.authenticityState,
             "German TSL should have valid signature"
         )
         assertEquals("DE", result.source.territory, "Should identify as German TSL")
@@ -94,7 +146,7 @@ class TslSignatureValidationTest {
         val result = TslXmlParser.parse(xml, "test-no-sig", config = config)
 
         assertEquals(
-            AuthenticityState.SKIPPED_DEMO, result.source.authenticityState,
+            AuthenticityState.UNVERIFIED, result.source.assurance.authenticityState,
             "Should skip signature validation when disabled"
         )
         assertNull(result.signatureValidation, "Should not have signature validation result")
@@ -120,7 +172,8 @@ class TslSignatureValidationTest {
 
         println("Expected exception: ${exception.message}")
         assertNotNull(exception.validationResult, "Should include validation result")
-        assertEquals(AuthenticityState.FAILED, exception.validationResult?.state)
+        assertEquals(AuthenticityState.UNVERIFIED, exception.validationResult?.state)
+        assertEquals(SignatureStatus.NOT_PRESENT, exception.validationResult?.signatureStatus)
     }
 
     @Test
@@ -137,7 +190,7 @@ class TslSignatureValidationTest {
 
         // Should parse but mark as failed
         assertEquals(
-            AuthenticityState.FAILED, result.source.authenticityState,
+            AuthenticityState.FAILED, result.source.assurance.authenticityState,
             "Should mark as FAILED when signature validation fails in lenient mode"
         )
 
@@ -170,7 +223,7 @@ class TslSignatureValidationTest {
         val result = TslXmlParser.parse(tamperedXml, "tampered", config = config)
 
         assertEquals(
-            AuthenticityState.FAILED, result.source.authenticityState,
+            AuthenticityState.FAILED, result.source.assurance.authenticityState,
             "Tampered content should fail signature validation"
         )
 

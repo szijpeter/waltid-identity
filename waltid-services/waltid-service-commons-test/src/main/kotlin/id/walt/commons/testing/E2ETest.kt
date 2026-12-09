@@ -12,7 +12,6 @@ import id.walt.commons.featureflag.AbstractFeature
 import id.walt.commons.featureflag.FeatureManager
 import id.walt.commons.featureflag.ServiceFeatureCatalog
 import io.ktor.client.*
-import io.ktor.client.engine.okhttp.*
 import io.ktor.client.plugins.*
 import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.client.plugins.logging.*
@@ -28,7 +27,7 @@ class E2ETest(
     val host: String = "localhost",
     val port: Int = 22222,
     val failEarly: Boolean = false,
-    val loglevelOption: String = "trace"
+    val loglevelOption: String = "debug"
 ) {
 
     data class TestStats(
@@ -38,14 +37,14 @@ class E2ETest(
     )
 
     private val e2eHost = this.host
-    private val e2ePort = this.port
+    private var e2ePort = this.port
 
     fun testHttpClient(
         bearerToken: String? = null,
         doFollowRedirects: Boolean = true,
         block: HttpClientConfig<*>.() -> Unit = {}
     ) =
-        HttpClient(OkHttp) {
+        HttpClient() {
             install(ContentNegotiation) {
                 json()
             }
@@ -71,7 +70,7 @@ class E2ETest(
         val term = Terminal(ansiLevel = AnsiLevel.TRUECOLOR)
     }
 
-    fun getBaseURL() = "http://$host:$port"
+    fun getBaseURL() = "http://$host:$e2ePort"
 
     fun getTestStats(): TestStats {
         val succeeded = testResults.count { it.isSuccess }
@@ -103,7 +102,10 @@ class E2ETest(
                     preload.invoke()
                 },
                 init = init,
-                run = E2ETestWebService(module).runService(suspend { block.invoke(this) }, host, port)
+                run = E2ETestWebService(module).runService({ boundPort: Int ->
+                    e2ePort = boundPort
+                    block.invoke(this)
+                }, host, port)
             )
         ),
         timeout = timeout,
@@ -127,7 +129,7 @@ class E2ETest(
                 run = E2ETestWebService(Application::e2eTestModule).run(block)
             )
         )*/
-        service.main(arrayOf("-l", loglevelOption))
+        service.run(arrayOf("-l", loglevelOption))
 
         term.println("\n" + TextColors.magenta("Test results:"))
         testResults.forEachIndexed { index, result ->
@@ -154,8 +156,10 @@ class E2ETest(
     }
 
     suspend fun <T> testAndReturn(name: String, function: suspend () -> T): T {
-        val res = test(name, function)
-        return (res as Result<T>).getOrThrow()
+        // The reporting helper forwards the callback's value unchanged.
+        @Suppress("UNCHECKED_CAST")
+        val res = test(name, function) as Result<T>
+        return res.getOrThrow()
     }
 
     suspend fun test(name: String, function: suspend () -> Any?): Result<Any?> {
@@ -178,14 +182,23 @@ class E2ETest(
 
         testResults.add(result)
 
-        term.println(TextColors.blue("End result of test \"$name\": $result"))
-
+        term.println(
+            TextColors.blue(
+                "End result of test \"$name\": '${truncatedResult(result.toString())}'"
+            )
+        )
 
         if (result.isFailure) {
             result.exceptionOrNull()!!.printStackTrace()
         }
 
-        term.println(TextStyles.bold(TextColors.cyan("---===  End  ${id}. test: $name === ---") + " " + result.toSuccessString()) + "\n")
+        term.println(
+            TextStyles.bold(
+                TextColors.cyan("---===  End  ${id}. test: $name === ---") + " " + truncatedResult(
+                    result.toSuccessString()
+                )
+            ) + "\n"
+        )
 
         val overallSuccess = testResults.count { it.isSuccess }
         val failed = testResults.size - overallSuccess
@@ -195,4 +208,12 @@ class E2ETest(
         return result
     }
 
+    private val maxResultLength = 300
+
+    fun truncatedResult(resultString: String): String =
+        if (resultString.length > maxResultLength) {
+            "${resultString.take(maxResultLength)}..."
+        } else {
+            resultString
+        }
 }

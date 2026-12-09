@@ -1,15 +1,17 @@
 import io.ktor.plugin.features.*
 
-object Versions {
-    const val HOPLITE_VERSION = "2.9.0"
-}
-
 plugins {
     id("waltid.ktorbackend")   // Handles Kotlin, App config, Start scripts, Version props
     id("waltid.ktordocker")    // Handles Jib, Docker credentials, Platforms
+    id("waltid.x509")          // Test mdoc issuer certificates
 }
 
 group = "id.walt"
+
+tasks.test {
+    // Let Klogging load the test resource and its DEBUG capture sink.
+    setEnvironment(environment - setOf("KLOGGING_CONFIG_PATH", "KLOGGING_CONFIG_JSON_PATH"))
+}
 
 dependencies {
     api(project(":waltid-services:waltid-service-commons"))
@@ -39,7 +41,7 @@ dependencies {
     implementation(identityLibs.ktor.client.serialization)
     implementation(identityLibs.ktor.client.content.negotiation)
     implementation(identityLibs.ktor.client.json)
-    implementation(identityLibs.ktor.client.okhttp)
+    implementation(identityLibs.ktor.client.java)
     implementation(identityLibs.ktor.client.logging)
 
 
@@ -57,8 +59,8 @@ dependencies {
     /* -- Misc --*/
 
     // Config
-    implementation("com.sksamuel.hoplite:hoplite-core:${Versions.HOPLITE_VERSION}")
-    implementation("com.sksamuel.hoplite:hoplite-hocon:${Versions.HOPLITE_VERSION}")
+    implementation(identityLibs.hoplite.core)
+    implementation(identityLibs.hoplite.hocon)
 
     // Logging
     implementation(identityLibs.oshai.kotlinlogging)
@@ -70,7 +72,7 @@ dependencies {
     testImplementation(identityLibs.bundles.waltid.ktortesting)
     testImplementation(identityLibs.kotlinx.coroutines.test)
     testImplementation(identityLibs.kotlinx.serialization.cbor)
-    testImplementation("org.bouncycastle:bcprov-lts8on:2.73.9")
+    testImplementation(identityLibs.bouncycastle.prov)
     testImplementation(project(":waltid-services:waltid-service-commons-test"))
     testImplementation(project(":waltid-libraries:protocols:waltid-openid4vp-wallet"))
     testImplementation(project(":waltid-libraries:credentials:waltid-holder-policies"))
@@ -85,11 +87,30 @@ dependencies {
     api(project(":waltid-libraries:protocols:waltid-openid4vp-verifier"))
     api(project(":waltid-libraries:protocols:waltid-openid4vp-verifier-openapi"))
     implementation(project(":waltid-libraries:protocols:waltid-18013-7-verifier"))
+    implementation(project(":waltid-libraries:crypto:waltid-jose"))
+    implementation(project(":waltid-libraries:crypto:waltid-crypto2-migration-v1"))
     implementation(project(":waltid-libraries:web:waltid-ktor-notifications"))
 }
 
 application {
     mainClass.set("id.walt.verifier2.MainKt")
+}
+
+// ISO 18013-5 issuer chain the mdoc tests sign their fixtures with (see MdlTestFixture.kt).
+x509 {
+    outputDirectory = layout.buildDirectory.dir("generated/x509/test")
+    iaca("mdl-fixture-iaca") {
+        subject = "C=AT,CN=Waltid Test IACA"
+        issuerAlternativeNameUri = "https://walt.id"
+    }
+    documentSigner("mdl-fixture-ds") {
+        issuer = "mdl-fixture-iaca"
+        subject = "C=AT,CN=Waltid Test Document Signer"
+        crlDistributionPointUri = "https://walt.id/crl"
+    }
+}
+sourceSets.test {
+    resources.srcDir(files(x509.outputDirectory).builtBy(tasks.generateX509Certificates))
 }
 
 buildConfig {

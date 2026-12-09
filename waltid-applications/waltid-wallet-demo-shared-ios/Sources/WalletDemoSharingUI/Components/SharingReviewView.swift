@@ -1,0 +1,198 @@
+import SwiftUI
+import WalletSDK
+
+/// The wallet's single presentation-review surface, shared by every transport that can ask for a
+/// credential.
+///
+/// The host owns the transport, the preview handle and the operating-system result; this view owns
+/// only the rendering of what the user is being asked and the reporting of what they chose.
+public struct SharingReviewView: View {
+    @Environment(\.credentialStatusUI) private var statusUI
+    @StateObject private var submission = ReviewSubmissionGate<ReviewSubmissionBinding<SharingSubmissionKey?>>()
+    private let review: SharingReviewModel
+    private let selection: SharingSelection
+    private let selectionComplete: Bool
+    private let isLoading: Bool
+    private let isReadOnly: Bool
+    private let onToggleCredential: (PresentationCredentialSelection) -> Void
+    private let onToggleDisclosure: (PresentationDisclosureSelection) -> Void
+    private let onSubmit: ([String: String]) -> Void
+    private let requestIdentity: AnyHashable?
+    private let onReject: (() -> Void)?
+    private let onCancel: () -> Void
+    private let compact: Bool
+    private let showsCredentialStatus: Bool
+    private let showActions: Bool
+    private let paymentReview: PaymentReviewState
+    private let claimReview: ClaimReviewState
+    private let onRetryClaimReview: () -> Void
+    @State private var normalizedDetails: [CredentialDetails] = []
+    private struct NormalizationInput: Equatable {
+        let options: [PresentationCredentialOption]
+        let includeDisclosures: Bool
+    }
+    @State private var normalizedInput: NormalizationInput?
+    private var usesLegacyClaimReview: Bool { if case .legacy = claimReview { return true }; return false }
+    private var normalizationInput: NormalizationInput {
+        NormalizationInput(options: review.credentialOptions, includeDisclosures: usesLegacyClaimReview)
+    }
+    private var isNormalized: Bool { normalizedInput == normalizationInput }
+    private var credentialDetails: [CredentialDetails] { isNormalized ? normalizedDetails : [] }
+
+    /// Renders one sharing review.
+    ///
+    /// - Parameters:
+    ///   - review: What the user is being asked to share, already mapped off the transport's preview.
+    ///   - selection: Credentials and disclosures currently chosen.
+    ///   - selectionComplete: Whether the request is satisfied, which is what enables Share.
+    ///   - isLoading: Whether an operation is in flight, which disables every action.
+    ///   - isReadOnly: Whether the review is a record of a finished presentation rather than a prompt.
+    ///   - onReject: Sends a protocol-level refusal to the requester. Pass `nil` for transports with
+    ///     no such message - the platform Digital Credentials APIs return a cancellation instead, and
+    ///     offering both Reject and Cancel there would promise the requester gets told two different
+    ///     things.
+    public init(
+        review: SharingReviewModel,
+        selection: SharingSelection,
+        selectionComplete: Bool,
+        isLoading: Bool = false,
+        isReadOnly: Bool = false,
+        onToggleCredential: @escaping (PresentationCredentialSelection) -> Void,
+        onToggleDisclosure: @escaping (PresentationDisclosureSelection) -> Void,
+        onSubmit: @escaping ([String: String]) -> Void,
+        onReject: (() -> Void)? = nil,
+        onCancel: @escaping () -> Void,
+        compact: Bool = false,
+        showActions: Bool = true,
+        showsCredentialStatus: Bool = true,
+        paymentReview: PaymentReviewState = .notRequired,
+        claimReview: ClaimReviewState = .legacy,
+        onRetryClaimReview: @escaping () -> Void = {},
+        requestIdentity: AnyHashable? = nil
+    ) {
+        self.review = review
+        self.selection = selection
+        self.selectionComplete = selectionComplete
+        self.isLoading = isLoading
+        self.isReadOnly = isReadOnly
+        self.onToggleCredential = onToggleCredential
+        self.onToggleDisclosure = onToggleDisclosure
+        self.onSubmit = onSubmit
+        self.onReject = onReject
+        self.onCancel = onCancel
+        self.compact = compact
+        self.showsCredentialStatus = showsCredentialStatus
+        self.showActions = showActions
+        self.paymentReview = paymentReview
+        self.claimReview = claimReview
+        self.onRetryClaimReview = onRetryClaimReview
+        self.requestIdentity = requestIdentity
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if showActions { ReviewChangedNotice(submission) }
+            SharingRequestSections(request: review.request, paymentReview: paymentReview)
+
+            if !review.credentialOptions.isEmpty && credentialDetails.isEmpty {
+                WalletProgressRow("Loading credentials…")
+            }
+
+            WalletSection(compact || !review.credentialOptions.contains(where: review.allowsCredentialSelection)
+                ? "Requested credentials" : "Select credentials to share") {
+                VStack(spacing: 0) {
+                    if review.credentialOptions.isEmpty {
+                        Text("No credentials available").font(.caption).foregroundStyle(.secondary).padding(16)
+                    }
+                    ForEach(Array(review.credentialOptions.enumerated()), id: \.element.id) { index, option in
+                        if let details = credentialDetails.first(where: { $0.id == option.selection.id }) {
+                            if index > 0 { Divider() }
+                            SharingCredentialRow(option: option, details: details, selection: selection,
+                                isLoading: isLoading, isReadOnly: isReadOnly || !review.allowsCredentialSelection(option),
+                                onToggleCredential: onToggleCredential,
+                                hasAlternatives: review.credentialOptions.filter { $0.queryID == option.queryID }.count > 1,
+                                showsCredentialStatus: showsCredentialStatus,
+                                showAdditionalInformationHint: usesLegacyClaimReview)
+                        }
+                    }
+                }
+            }
+            if case .legacy = claimReview {
+            let groups = review.informationToShare(selection: selection, details: credentialDetails)
+            WalletSection(String(localized: "Information to share", bundle: .module)) {
+                VStack(spacing: 0) {
+                    if groups.isEmpty {
+                        Text("Select a credential to see what will be shared.", bundle: .module)
+                            .font(.body).padding(16)
+                    }
+                    ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
+                        if index > 0 { Divider() }
+                        ReviewInformationGroup(title: group.details.cardSummary.title) {
+                            ForEach(Array(group.fields.enumerated()), id: \.element.id) { index, field in
+                                if index > 0 { Divider() }
+                                if !field.optionalSelections.isEmpty && !isReadOnly {
+                                    Toggle(isOn: Binding(get: { field.included }, set: { include in
+                                        field.optionalSelections.filter { selection.disclosures.contains($0) != include }
+                                            .forEach(onToggleDisclosure)
+                                    })) { fieldContent(field) }
+                                    .toggleStyle(ReviewCheckboxToggleStyle()).disabled(isLoading)
+                                    .accessibilityIdentifier(WalletAccessibilityID.presentationDisclosureToggle(field.optionalSelections.sorted { $0.id < $1.id }[0].id))
+                                } else { fieldContent(field) }
+                            }
+                            if group.fields.isEmpty { Text("No additional information to share.", bundle: .module).font(.footnote) }
+                        }
+                    }
+                }
+            }.accessibilityElement(children: .contain)
+                .accessibilityIdentifier("review-information-to-share")
+            } else {
+                EffectiveSharingInformationView(state: claimReview, enabled: !isLoading, readOnly: isReadOnly,
+                    onToggle: onToggleDisclosure, onRetry: onRetryClaimReview)
+            }
+
+            if !isReadOnly && showActions {
+                ReviewActions(
+                    gate: submission,
+                    selectionComplete: selectionComplete && isNormalized && claimReview.canConfirm && requestIdentity != nil,
+                    isLoading: isLoading,
+                    reviewKey: requestIdentity.map { SharingSubmissionKey(requestIdentity: $0, review: review, selection: selection, claimReview: claimReview) },
+                    credentialStatuses: statusUI.selectedStatuses(review: review, selection: selection),
+                    onSubmit: onSubmit,
+                    onReject: onReject,
+                    onCancel: onCancel,
+                    paymentReview: paymentReview,
+                    isPayment: review.request.hasPaymentTransaction
+                )
+            }
+        }
+        .preference(key: SharingReviewReadinessKey.self, value: isNormalized ? review.credentialOptions : [])
+        .task(id: normalizationInput) { [input = normalizationInput] in
+            normalizedInput = nil
+            normalizedDetails = []
+            let snapshot = await CredentialDisplayNormalizer.sharingDetails(
+                for: input.options, includeDisclosures: input.includeDisclosures
+            )
+            guard !Task.isCancelled else { return }
+            normalizedDetails = snapshot
+            normalizedInput = input
+        }
+    }
+
+    private func fieldContent(_ field: SharingInformationField) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ClaimValueRow(item: field.item)
+            if field.alwaysIncluded || !field.optionalSelections.isEmpty {
+                Text(!field.included ? "Not shared" : field.alwaysIncluded ? "Always included by this credential" : "Optional")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// The exact options whose normalized rows entered layout. Hosts gate confirmation on this snapshot.
+public struct SharingReviewReadinessKey: PreferenceKey {
+    public static let defaultValue: [PresentationCredentialOption] = []
+    public static func reduce(value: inout [PresentationCredentialOption], nextValue: () -> [PresentationCredentialOption]) {
+        value += nextValue()
+    }
+}

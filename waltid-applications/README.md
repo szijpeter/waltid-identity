@@ -82,22 +82,20 @@ Web3 login application. Nuxt.js application demonstrating Web3 wallet-based auth
 
 ### Mobile Applications
 
-### [🟢 waltid-android](./waltid-android)
-Android wallet application. Native Android application demonstrating wallet functionality, credential management, and cryptographic operations on Android.
+### [🟢 waltid-wallet-demo-compose](./waltid-wallet-demo-compose)
+Compose Multiplatform wallet demo for the mobile wallet SDK. Demonstrates credential issuance, presentation, platform-backed keys, and persistence on Android and iOS. The Web/Wasm host is a separate custodial demo backed by Wallet API2.
 
-**Use when:** You need a reference Android wallet implementation, want to understand Android integration patterns, or need a mobile wallet for testing.
+**Use when:** You need the current cross-platform mobile wallet demo, Android or iOS integration tests, or a reference for wallet SDK integration in a mobile app.
+
+### [🟢 waltid-wallet-demo-ios](./waltid-wallet-demo-ios)
+Native iOS wallet demo app. SwiftUI application using the `WalletSDK` Swift package backed by Kotlin Multiplatform wallet SDK components, with iOS Keychain / Secure Enclave-backed keys and XCTest coverage for public EUDI, public demo, and Enterprise mobile flows.
+
+**Use when:** You need a native iOS wallet SDK reference implementation, iOS-specific integration patterns, or iOS wallet E2E coverage.
+
+<br />
+<br />
 
 ### Test Applications
-
-### [🟡 waltid-crypto-ios-testApp](./waltid-crypto-ios-testApp)
-iOS test application for crypto library. Demonstrates cryptographic operations and key management on iOS.
-
-**Use when:** You need to test iOS cryptographic functionality or understand iOS crypto integration.
-
-### [🟡 waltid-openid4vc-ios-testApp](./waltid-openid4vc-ios-testApp)
-iOS test application for OpenID4VC library. Demonstrates OpenID4VC flows and credential operations on iOS.
-
-**Use when:** You need to test OpenID4VC functionality on iOS or understand iOS protocol integration.
 
 ### [🟢 waltid-digital-credentials](./waltid-digital-credentials)
 Standalone web test app for validating the Digital Credentials API flow directly against verifier endpoints. Provides a user-friendly interface for testing and debugging DC API verification flows.
@@ -117,4 +115,3 @@ Licensed under the [Apache License, Version 2.0](https://github.com/walt-id/walt
 <div align="center">
 <img src="../assets/walt-banner.png" alt="walt.id banner" />
 </div>
-

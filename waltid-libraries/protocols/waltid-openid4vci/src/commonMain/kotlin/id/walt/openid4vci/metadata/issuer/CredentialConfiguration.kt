@@ -20,8 +20,10 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonEncoder
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonUnquotedLiteral
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -49,7 +51,7 @@ data class CredentialConfiguration(
     @SerialName("cryptographic_binding_methods_supported")
     val cryptographicBindingMethodsSupported: Set<CryptographicBindingMethod>? = null,
     @SerialName("proof_types_supported")
-    val proofTypesSupported: Map<String, ProofType>? = null,
+    val proofTypesSupported: Map<String, ProofTypeMetadata>? = null,
     @SerialName("credential_metadata")
     val credentialMetadata: CredentialMetadata? = null,
     val customParameters: Map<String, JsonElement>? = null,
@@ -88,8 +90,8 @@ data class CredentialConfiguration(
             require(
                 algorithms.none {
                     (it is SigningAlgId.Jose && it.value.isBlank()) ||
-                        (it is SigningAlgId.LdSuite && it.value.isBlank()) ||
-                        (it is SigningAlgId.CoseName && it.value.isBlank())
+                            (it is SigningAlgId.LdSuite && it.value.isBlank()) ||
+                            (it is SigningAlgId.CoseName && it.value.isBlank())
                 }
             ) {
                 "credential_signing_alg_values_supported must not contain blank entries"
@@ -99,10 +101,12 @@ data class CredentialConfiguration(
                     require(algorithms.all { it is SigningAlgId.LdSuite }) {
                         "credential_signing_alg_values_supported must contain LD suite identifiers for ${format.value}"
                     }
+
                 CredentialFormat.MSO_MDOC ->
-                    require(algorithms.all { it is SigningAlgId.CoseValue || it is SigningAlgId.CoseName }) {
-                        "credential_signing_alg_values_supported must contain COSE identifiers for ${format.value}"
+                    require(algorithms.all { it is SigningAlgId.CoseValue }) {
+                        "credential_signing_alg_values_supported must contain numeric COSE identifiers for ${format.value}"
                     }
+
                 else ->
                     require(algorithms.all { it is SigningAlgId.Jose }) {
                         "credential_signing_alg_values_supported must contain JOSE identifiers for ${format.value}"
@@ -148,7 +152,7 @@ internal object CredentialConfigurationSerializer : KSerializer<CredentialConfig
                 put("cryptographic_binding_methods_supported", Json.encodeToJsonElement(serializer, it))
             }
             value.proofTypesSupported?.let {
-                val serializer = MapSerializer(String.serializer(), ProofType.serializer())
+                val serializer = MapSerializer(String.serializer(), ProofTypeMetadata.serializer())
                 put("proof_types_supported", Json.encodeToJsonElement(serializer, it))
             }
             value.credentialMetadata?.let {
@@ -191,7 +195,7 @@ internal object CredentialConfigurationSerializer : KSerializer<CredentialConfig
                 lenientJson.decodeFromJsonElement(serializer, it)
             },
             proofTypesSupported = jsonObject["proof_types_supported"]?.let {
-                val serializer = MapSerializer(String.serializer(), ProofType.serializer())
+                val serializer = MapSerializer(String.serializer(), ProofTypeMetadata.serializer())
                 lenientJson.decodeFromJsonElement(serializer, it)
             },
             credentialMetadata = jsonObject["credential_metadata"]?.let {
@@ -219,7 +223,7 @@ data class CredentialDefinition(
  * Metadata about a supported proof type.
  */
 @Serializable
-data class ProofType(
+data class ProofTypeMetadata(
     @SerialName("proof_signing_alg_values_supported")
     val proofSigningAlgValuesSupported: Set<String>,
     @SerialName("key_attestations_required")
@@ -288,17 +292,21 @@ data class CredentialMetadata(
 }
 
 /**
- * Claim description object (Appendix B.2).
+ * Claim description object (Appendix B.2). Paths use string keys, integer indexes/map keys,
+ * and null array wildcards (Appendix C). Format-specific path semantics apply when resolving a claim.
  */
 @Serializable
 data class ClaimDescription(
-    val path: List<String>,
+    @Serializable(with = ClaimDescriptionPathSerializer::class)
+    val path: List<JsonElement>,
     val mandatory: Boolean? = null,
     val display: List<ClaimDisplay>? = null,
 ) {
     init {
         require(path.isNotEmpty()) { "claim description path must not be empty" }
-        require(path.none { it.isBlank() }) { "claim description path must not contain blank segments" }
+        require(path.all { canonicalClaimPathSegment(it) == it }) {
+            "claim description path must contain only strings, integers, or null wildcards"
+        }
         display?.let { entries ->
             require(entries.isNotEmpty()) { "claim description display must not be empty" }
             val locales = entries.mapNotNull { it.locale }
@@ -307,6 +315,35 @@ data class ClaimDescription(
             }
         }
     }
+}
+
+/**
+ * The claims path pointer segment as stored and serialized (Appendix C), or null if it is not a string, an integer
+ * written as plain digits, or a null wildcard. Integers become unquoted literals, so their digits are kept exactly.
+ */
+@OptIn(ExperimentalSerializationApi::class)
+internal fun canonicalClaimPathSegment(segment: JsonElement): JsonElement? = when {
+    segment == JsonNull -> JsonNull
+    segment !is JsonPrimitive -> null
+    segment.isString -> segment
+    integerPathSegment.matches(segment.content) -> JsonUnquotedLiteral(segment.content)
+    else -> null
+}
+
+private val integerPathSegment = Regex("-?(0|[1-9][0-9]*)")
+
+/** Preserve integer literals without conversion through a platform numeric type. */
+@OptIn(ExperimentalSerializationApi::class)
+object ClaimDescriptionPathSerializer : KSerializer<List<JsonElement>> {
+    private val delegate = ListSerializer(JsonElement.serializer())
+    override val descriptor: SerialDescriptor = delegate.descriptor
+
+    override fun deserialize(decoder: Decoder): List<JsonElement> = delegate.deserialize(decoder).map(::canonical)
+
+    override fun serialize(encoder: Encoder, value: List<JsonElement>) = delegate.serialize(encoder, value.map(::canonical))
+
+    private fun canonical(segment: JsonElement): JsonElement = canonicalClaimPathSegment(segment)
+        ?: throw SerializationException("claim description path segment must be a string, integer, or null wildcard: $segment")
 }
 
 @Serializable

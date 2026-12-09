@@ -7,6 +7,11 @@ on:
         description: "release version"
         required: true
         type: string
+      checkout-refs:
+        description: "Exact commits to check out, as a JSON object of unified, identity, enterprise and enterprise_license SHAs (defaults to the branch with main fallback)"
+        required: false
+        type: string
+        default: ''
       deployment:
         description: "deployment file suffix (defaults to dev)"
         required: false
@@ -23,65 +28,65 @@ on:
         type: string
         default: "test-enterprise-main"
       kubeconfig_secret:
-        description: "The name of the kubeconfig secret to use (defaults to 'AKS_KUBE_CONFIG')"
+        description: "The name of the kubeconfig secret to use (defaults to 'KUBE_CONFIG')"
         required: false
         type: string
-        default: "AKS_KUBE_CONFIG"
+        default: "KUBE_CONFIG"
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
     env:
       IMAGE_TAG: ${{ inputs.version }}
-      KEYCLOAK: ${{ secrets.DEV_KEYCLOAK_CLIENT_SECRET }}
     strategy:
       matrix:
         services:
-          - k8s: waltid-identity/waltid-services/waltid-issuer-api/k8s
-            name: issuer
-            namespace: ${{ inputs.oss }}
-          - k8s: waltid-identity/waltid-services/waltid-verifier-api/k8s
-            name: verifier
+          - k8s: waltid-identity/waltid-services/waltid-issuer-api2/k8s
+            name: issuer2
             namespace: ${{ inputs.oss }}
           - k8s: waltid-identity/waltid-services/waltid-verifier-api2/k8s
             name: verifier2
             namespace: ${{ inputs.oss }}
-          - k8s: waltid-identity/waltid-services/waltid-wallet-api/k8s
-            name: web-wallet
+          - k8s: waltid-identity/waltid-services/waltid-wallet-api2/k8s
+            name: wallet-api2
             namespace: ${{ inputs.oss }}
-            keycloak: true
-          - k8s: waltid-identity/waltid-applications/waltid-web-portal/k8s
-            name: portal
+          - k8s: waltid-identity/waltid-applications/waltid-web-portal2/k8s
+            name: portal2
             namespace: ${{ inputs.oss }}
           - k8s: waltid-identity/waltid-applications/waltid-digital-credentials/k8s
             name: digital-credentials
             namespace: ${{ inputs.oss }}
+          - k8s: waltid-identity/waltid-applications/waltid-credentials/k8s
+            name: credentials
+            namespace: ${{ inputs.oss }}
           - k8s: waltid-identity/waltid-services/waltid-verifier-api/k8s/opa
             name: opa
+            namespace: ${{ inputs.oss }}
+          - k8s: waltid-identity/docs/mobile-sdk-api/k8s
+            name: sdk-docs
             namespace: ${{ inputs.oss }}
           - k8s: waltid-identity-enterprise/k8s
             name: waltid-enterprise
             namespace: ${{ inputs.enterprise }}
+          - k8s: waltid-identity-enterprise/k8s
+            name: waltid-enterprise-postgres
+            namespace: test-enterprise-postgres
           - k8s: waltid-identity-enterprise/k8s
             name: waltid-enterprise-sandbox
             namespace: sandbox-enterprise-main
 
     steps:
       - name: Checkout all repos with ref fallback
-        uses: walt-id/waltid-identity/.github/actions/checkout-repos@29f904ce0de831e02fe64507ebe284b02e66b50e
+        uses: walt-id/waltid-identity/.github/actions/checkout-repos@d689d1e773d6918cc42299b3cf9563a9ebce3ca0
         with:
           token: ${{ secrets.GH_ACCESS_TOKEN }}
+          resolved-refs: ${{ inputs.checkout-refs }}
 
       - name: Prepare CD - ${{ matrix.services.name }}
-        if: matrix.services.name != 'waltid-enterprise' && matrix.services.name != 'waltid-enterprise-sandbox'
+        if: matrix.services.name != 'waltid-enterprise' && matrix.services.name != 'waltid-enterprise-sandbox' && matrix.services.name != 'waltid-enterprise-postgres'
         run: |
-          modified_deployment=$(sed "s/_DEFAULT_DEPLOYMENT_/$GITHUB_SHA/g" ${{ matrix.services.k8s }}/deployment-${{ inputs.deployment }}.yaml | \
-                                sed "s/__DEFAULT_IMAGE_TAG__/$IMAGE_TAG/g")
-          if [ "${{ matrix.services.keycloak }}" == true ]; then
-            echo "$modified_deployment" | sed "s/__DEFAULT_KEYCLOAK_CLIENT_SECRET__/$KEYCLOAK/g" > ${{ matrix.services.k8s }}/deployment_mod.yaml
-          else
-            echo "$modified_deployment" > ${{ matrix.services.k8s }}/deployment_mod.yaml
-          fi
+          sed "s/_DEFAULT_DEPLOYMENT_/$GITHUB_SHA/g" ${{ matrix.services.k8s }}/deployment-${{ inputs.deployment }}.yaml | \
+            sed "s/__DEFAULT_IMAGE_TAG__/$IMAGE_TAG/g" > ${{ matrix.services.k8s }}/deployment_mod.yaml
       - name: Prepare CD
         if: matrix.services.name == 'waltid-enterprise'
         run: |
@@ -89,16 +94,29 @@ jobs:
           sed "s/__DEFAULT_IMAGE_TAG__/$IMAGE_TAG/g" |
           sed "s!mongodb://root:password@localhost:27017/!${{ secrets.MONGODB_URL }}!g" > ${{ matrix.services.k8s }}/deployment_mod.yaml
       - name: Prepare CD
+        if: matrix.services.name == 'waltid-enterprise-postgres'
+        run: |
+          sed "s/_DEFAULT_DEPLOYMENT_/${GITHUB_SHA}/g" ${{ matrix.services.k8s }}/deployment-postgres-dev.yaml |
+          sed "s/__DEFAULT_IMAGE_TAG__/$IMAGE_TAG/g" > ${{ matrix.services.k8s }}/deployment_mod.yaml
+      - name: Prepare CD
         if: matrix.services.name == 'waltid-enterprise-sandbox' && inputs.deployment == 'prod'
         run: |
           sed "s/_DEFAULT_DEPLOYMENT_/${GITHUB_SHA}/g" ${{ matrix.services.k8s }}/sandbox-aks.yaml | 
           sed "s/__DEFAULT_IMAGE_TAG__/$IMAGE_TAG/g" |
           sed "s!mongodb://root:password@localhost:27017/!${{ secrets.MONGODB_URL }}!g" > ${{ matrix.services.k8s }}/deployment_mod.yaml
 
+      - name: Setup kubectl
+        if: ${{ hashFiles(format('{0}/deployment_mod.yaml', matrix.services.k8s)) != '' }}
+        uses: azure/setup-kubectl@776406bce94f63e41d621b960d78ee25c8b76ede # v4.0.1
+
       - name: Continuous deployment - ${{ matrix.services.name }}
         if: ${{ hashFiles(format('{0}/deployment_mod.yaml', matrix.services.k8s)) != '' }}
-        uses: actions-hub/kubectl@master
         env:
           KUBE_CONFIG: ${{ secrets[inputs.kubeconfig_secret] }}
-        with:
-          args: apply -n ${{ matrix.services.namespace }} -f ${{ matrix.services.k8s }}/deployment_mod.yaml
+          NAMESPACE: ${{ matrix.services.namespace }}
+          MANIFEST: ${{ matrix.services.k8s }}/deployment_mod.yaml
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+          (umask 077; printf '%s' "$KUBE_CONFIG" | base64 -d > "$KUBECONFIG")
+          kubectl apply -n "$NAMESPACE" -f "$MANIFEST"

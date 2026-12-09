@@ -1,0 +1,884 @@
+{
+  "schemaVersion": 1,
+  "issuer": {
+    "identifier": "https://issuer.example",
+    "name": "Example City"
+  },
+  "credential": {
+    "id": "visual-resident-card",
+    "title": "Resident card",
+    "format": "dc+sd-jwt",
+    "addedAt": "2026-01-15T12:00:00Z",
+    "data": {
+      "given_name": "Ada",
+      "family_name": "Lovelace",
+      "resident_address": {
+        "street_address": "12 Example Street",
+        "locality": "Vienna"
+      },
+      "children": [
+        "Alice",
+        "Bob"
+      ],
+      "optional_note": null,
+      "is_employee": false,
+      "balance": 0
+    },
+    "portraitFile": "synthetic-portrait.jpg",
+    "signatureFile": "synthetic-signature.png"
+  },
+  "offer": {
+    "batchSize": 3,
+    "credentials": [
+      {
+        "configurationId": "resident-card",
+        "format": "dc+sd-jwt",
+        "title": "Resident card",
+        "backgroundColor": "#164A61",
+        "copies": 2,
+        "claims": [
+          {
+            "path": [
+              "given_name"
+            ],
+            "label": "Given name",
+            "mandatory": true
+          },
+          {
+            "path": [
+              "family_name"
+            ],
+            "label": "Family name",
+            "mandatory": true
+          },
+          {
+            "path": [
+              "email"
+            ],
+            "label": "Contact email",
+            "mandatory": false
+          }
+        ]
+      },
+      {
+        "configurationId": "library-card",
+        "format": "dc+sd-jwt",
+        "title": "Library membership",
+        "backgroundColor": "#664373",
+        "copies": 1,
+        "claims": [
+          {
+            "path": [
+              "member_id"
+            ],
+            "label": "Member number",
+            "mandatory": true
+          }
+        ]
+      }
+    ]
+  },
+  "nearby": {
+    "qrPayload": "mdoc:visual-fixture-not-a-live-engagement",
+    "review": {
+      "id": "5c93e12c-35e8-4a8b-87ae-c9859e760174",
+      "credentialId": "visual-nearby-credential",
+      "docType": "org.iso.18013.5.1.mDL",
+      "namespace": "org.iso.18013.5.1",
+      "element": "given_name",
+      "label": "Given name",
+      "value": "Alex",
+      "title": "Mobile Driving Licence",
+      "issuer": "Example licensing authority",
+      "reader": "City service desk",
+      "backgroundColor": "#174F64",
+      "completedAt": "2026-10-02T12:00:00Z",
+      "permissionMessage": "Bluetooth permission is required",
+      "expiredMessage": "Prepared sharing expired. Review the request again before sharing."
+    }
+  },
+  "batchOutcome": {
+    "status": "Saved credentials: 1. Pending targets: 1.",
+    "pendingId": "visual-deferred-library",
+    "pendingConfigurationId": "library-card",
+    "pendingMetadata": {
+      "credentialDisplay": [
+        {
+          "name": "Library membership",
+          "locale": "en",
+          "background_color": "#664373"
+        }
+      ]
+    }
+  },
+  "payment": {
+    "revision": "visual-consent-revision-1",
+    "locale": "en",
+    "title": "Confirm payment",
+    "affirmativeAction": "Pay \u20ac11.56",
+    "denialAction": "Decline",
+    "fields": [
+      {
+        "name": "Payee",
+        "value": "Example Bookshop",
+        "placement": "Prominent",
+        "path": [
+          "payee",
+          "name"
+        ]
+      },
+      {
+        "name": "Payee ID",
+        "value": "bookshop-001",
+        "placement": "Main",
+        "path": [
+          "payee",
+          "id"
+        ]
+      },
+      {
+        "name": "Currency",
+        "value": "EUR",
+        "placement": "Prominent",
+        "path": [
+          "currency"
+        ]
+      },
+      {
+        "name": "Amount",
+        "value": "11.56",
+        "placement": "Prominent",
+        "path": [
+          "amount"
+        ]
+      },
+      {
+        "name": "Transaction identifier",
+        "value": "example-transaction-001",
+        "placement": "Details",
+        "path": [
+          "transaction_id"
+        ]
+      },
+      {
+        "name": "Technical reference",
+        "value": "No",
+        "placement": "Omitted",
+        "path": [
+          "amount_earmarked"
+        ]
+      }
+    ]
+  },
+  "keySetup": {
+    "options": [
+      {
+        "id": "option-0",
+        "recovery": {
+          "id": "new",
+          "title": "Without a backup",
+          "detail": "No signing-key backup is created. Credentials may need to be issued again if this key is lost."
+        },
+        "storage": {
+          "id": "hardware",
+          "title": "Hardware-backed key",
+          "detail": "The device protects this key in secure hardware. It cannot be restored elsewhere."
+        },
+        "approval": {
+          "id": "biometric",
+          "title": "Biometrics with timed approval",
+          "detail": "Biometric approval may be reused for ordinary signing for up to 10 seconds. Each payment requires fresh biometric approval."
+        }
+      },
+      {
+        "id": "option-1",
+        "recovery": {
+          "id": "new",
+          "title": "Without a backup",
+          "detail": "No signing-key backup is created. Credentials may need to be issued again if this key is lost."
+        },
+        "storage": {
+          "id": "native",
+          "title": "System key store",
+          "detail": "The device stores this key. Recoverable configurations can restore it on another device."
+        },
+        "approval": {
+          "id": "biometric",
+          "title": "Biometrics with timed approval",
+          "detail": "Biometric approval may be reused for ordinary signing for up to 10 seconds. Each payment requires fresh biometric approval."
+        }
+      },
+      {
+        "id": "option-2",
+        "recovery": {
+          "id": "new",
+          "title": "Without a backup",
+          "detail": "No signing-key backup is created. Credentials may need to be issued again if this key is lost."
+        },
+        "storage": {
+          "id": "native",
+          "title": "System key store",
+          "detail": "The device stores this key. Recoverable configurations can restore it on another device."
+        },
+        "approval": {
+          "id": "none",
+          "title": "No signing prompt",
+          "detail": "Signing does not require system approval."
+        }
+      },
+      {
+        "id": "option-3",
+        "recovery": {
+          "id": "backup:example",
+          "title": "Back up with Example provider",
+          "detail": "Saves your signing key. Credentials are not included."
+        },
+        "storage": {
+          "id": "native",
+          "title": "System key store",
+          "detail": "The device stores this key. Recoverable configurations can restore it on another device."
+        },
+        "approval": {
+          "id": "biometric",
+          "title": "Biometrics with timed approval",
+          "detail": "Biometric approval may be reused for ordinary signing for up to 10 seconds. Each payment requires fresh biometric approval."
+        }
+      }
+    ]
+  },
+  "sharing": {
+    "origin": "https://verifier.example",
+    "credentials": [
+      {
+        "queryId": "pid",
+        "credentialId": "credential-1",
+        "title": "Driving licence",
+        "issuer": "Test Issuer",
+        "format": "mso_mdoc",
+        "disclosures": [
+          {
+            "path": "org.iso.18013.5.1/given_name",
+            "label": "Given name",
+            "value": "Ada",
+            "required": true,
+            "selective": true,
+            "selectable": false,
+            "requested": true
+          }
+        ],
+        "data": {
+          "org.iso.18013.5.1": {
+            "given_name": "Ada",
+            "family_name": "Lovelace",
+            "birth_date": "1815-12-10"
+          }
+        }
+      },
+      {
+        "queryId": "payment",
+        "credentialId": "visual-payment-credential",
+        "title": "Payment authorisation",
+        "issuer": "Test Issuer",
+        "format": "dc+sd-jwt",
+        "disclosures": [
+          {
+            "path": "account_reference",
+            "label": "Account reference",
+            "value": "Example account",
+            "required": true,
+            "selective": true,
+            "selectable": false,
+            "requested": true
+          }
+        ],
+        "data": {
+          "account_reference": "Example account",
+          "account_holder": "Ada Lovelace"
+        }
+      }
+    ]
+  },
+  "paymentLocalized": {
+    "revision": "localized-signed-payment",
+    "locale": "de",
+    "title": null,
+    "affirmativeAction": "Zahlung verbindlich best\u00e4tigen",
+    "denialAction": null,
+    "fields": [
+      {
+        "name": "Empf\u00e4nger",
+        "value": "Example Bookshop",
+        "placement": "Prominent",
+        "path": [
+          "payee",
+          "name"
+        ]
+      },
+      {
+        "name": "Empf\u00e4nger-ID",
+        "value": "bookshop-001",
+        "placement": "Main",
+        "path": [
+          "payee",
+          "id"
+        ]
+      },
+      {
+        "name": "W\u00e4hrung",
+        "value": "EUR",
+        "placement": "Prominent",
+        "path": [
+          "currency"
+        ]
+      },
+      {
+        "name": "Betrag",
+        "value": "11.56",
+        "placement": "Prominent",
+        "path": [
+          "amount"
+        ]
+      },
+      {
+        "name": "Transaktions-ID",
+        "value": "example-transaction-001",
+        "placement": "Details",
+        "path": [
+          "transaction_id"
+        ]
+      },
+      {
+        "name": "Interne Referenz",
+        "value": "Nein",
+        "placement": "Omitted",
+        "path": [
+          "amount_earmarked"
+        ]
+      }
+    ],
+    "securityHint": "Pr\u00fcfen Sie Betrag und Empf\u00e4nger.",
+    "requiresUnsignedRequestWarning": false
+  },
+  "readerTrust": {
+    "sourceName": "example-reader-ca.pem",
+    "displayName": "Example Reader CA",
+    "subject": "CN=Example Reader CA, O=Example Authority",
+    "issuer": "CN=Example Reader CA, O=Example Authority",
+    "fingerprint": "12:34:56:78:12:34:56:78:12:34:56:78:12:34:56:78:12:34:56:78:12:34:56:78:12:34:56:78:12:34:56:78",
+    "validFrom": "2026-01-01T00:00:00Z",
+    "validUntil": "2031-01-01T00:00:00Z"
+  },
+  "sharingInformation": {
+    "origin": "https://verifier.example",
+    "credentials": [
+      {
+        "queryId": "identity",
+        "credentialId": "national-id",
+        "title": "National ID",
+        "issuer": "Example Government",
+        "format": "dc+sd-jwt",
+        "backgroundColor": "#2157A8",
+        "data": {
+          "given_name": "Ada",
+          "birth_date": "1815-12-10",
+          "family_name": "Lovelace"
+        },
+        "disclosures": [
+          {
+            "path": "given_name",
+            "label": "Given name",
+            "value": "Ada",
+            "required": true,
+            "selective": true,
+            "selectable": false,
+            "requested": true
+          },
+          {
+            "path": "birth_date",
+            "label": "Birth date",
+            "value": "1815-12-10",
+            "required": true,
+            "selective": true,
+            "selectable": false,
+            "requested": true
+          }
+        ]
+      },
+      {
+        "queryId": "identity",
+        "credentialId": "city-id",
+        "title": "City ID",
+        "issuer": "Example City",
+        "format": "dc+sd-jwt",
+        "backgroundColor": "#246B57",
+        "data": {
+          "given_name": "Ada",
+          "birth_date": "1815-12-10",
+          "family_name": "Lovelace",
+          "address": "Vienna"
+        },
+        "disclosures": [
+          {
+            "path": "given_name",
+            "label": "Given name",
+            "value": "Ada",
+            "required": true,
+            "selective": true,
+            "selectable": false,
+            "requested": true
+          },
+          {
+            "path": "birth_date",
+            "label": "Birth date",
+            "value": "1815-12-10",
+            "required": true,
+            "selective": true,
+            "selectable": false,
+            "requested": true
+          },
+          {
+            "path": "family_name",
+            "label": "Family name",
+            "value": "Lovelace",
+            "required": false,
+            "selective": false,
+            "selectable": false,
+            "requested": false
+          }
+        ]
+      },
+      {
+        "queryId": "membership",
+        "credentialId": "membership",
+        "title": "Library membership",
+        "issuer": "Example Library",
+        "format": "dc+sd-jwt",
+        "backgroundColor": "#744D9B",
+        "data": {
+          "member_number": "MEM-1234",
+          "membership_type": "Adult"
+        },
+        "disclosures": [
+          {
+            "path": "member_number",
+            "label": "Member number",
+            "value": "MEM-1234",
+            "required": true,
+            "selective": true,
+            "selectable": false,
+            "requested": true
+          }
+        ]
+      }
+    ]
+  },
+  "paymentScheduled": {
+    "revision": "paymentScheduled",
+    "locale": "en",
+    "title": "Confirm payment",
+    "affirmativeAction": "Confirm payment",
+    "denialAction": "Cancel payment",
+    "requiresUnsignedRequestWarning": false,
+    "fields": [
+      {
+        "name": "Transaction ID",
+        "value": "scheduled-reference",
+        "placement": "Details",
+        "path": [
+          "transaction_id"
+        ]
+      },
+      {
+        "name": "Payee",
+        "value": "Super Store",
+        "placement": "Prominent",
+        "path": [
+          "payee",
+          "name"
+        ]
+      },
+      {
+        "name": "Payee ID",
+        "value": "merchant-001",
+        "placement": "Main",
+        "path": [
+          "payee",
+          "id"
+        ]
+      },
+      {
+        "name": "Currency",
+        "value": "EUR",
+        "placement": "Prominent",
+        "path": [
+          "currency"
+        ]
+      },
+      {
+        "name": "Amount",
+        "value": "11.56",
+        "placement": "Prominent",
+        "path": [
+          "amount"
+        ]
+      },
+      {
+        "name": "Execution date and time",
+        "value": "2099-01-01T12:00:00Z",
+        "placement": "Main",
+        "path": [
+          "execution_date"
+        ]
+      },
+      {
+        "name": "Request started",
+        "value": "2026-11-04T10:00:00Z",
+        "placement": "Details",
+        "path": [
+          "date_time"
+        ]
+      },
+      {
+        "name": "Payee logo",
+        "value": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFUlEQVR4nGNgKPhAGhrVMKph+GoAADKWYBBGgv6DAAAAAElFTkSuQmCC",
+        "placement": "Details",
+        "path": [
+          "payee",
+          "logo"
+        ]
+      },
+      {
+        "name": "Payee website",
+        "value": "https://shop.example",
+        "placement": "Details",
+        "path": [
+          "payee",
+          "website"
+        ]
+      },
+      {
+        "name": "PISP legal name",
+        "value": "Example Payments Ltd",
+        "placement": "Details",
+        "path": [
+          "pisp",
+          "legal_name"
+        ]
+      },
+      {
+        "name": "PISP brand",
+        "value": "Example Payments",
+        "placement": "Details",
+        "path": [
+          "pisp",
+          "brand_name"
+        ]
+      },
+      {
+        "name": "PISP domain",
+        "value": "payments.example",
+        "placement": "Details",
+        "path": [
+          "pisp",
+          "domain_name"
+        ]
+      },
+      {
+        "name": "Estimated amount",
+        "value": "No",
+        "placement": "Details",
+        "path": [
+          "amount_estimated"
+        ]
+      },
+      {
+        "name": "Amount earmarked",
+        "value": "No",
+        "placement": "Details",
+        "path": [
+          "amount_earmarked"
+        ]
+      },
+      {
+        "name": "Instant transfer",
+        "value": "Yes",
+        "placement": "Details",
+        "path": [
+          "sct_inst"
+        ]
+      }
+    ]
+  },
+  "paymentRecurring": {
+    "revision": "paymentRecurring",
+    "locale": "en",
+    "title": "Confirm payment",
+    "affirmativeAction": "Confirm payment",
+    "denialAction": "Cancel payment",
+    "requiresUnsignedRequestWarning": false,
+    "fields": [
+      {
+        "name": "Transaction ID",
+        "value": "scheduled-reference",
+        "placement": "Details",
+        "path": [
+          "transaction_id"
+        ]
+      },
+      {
+        "name": "Payee",
+        "value": "Super Store",
+        "placement": "Prominent",
+        "path": [
+          "payee",
+          "name"
+        ]
+      },
+      {
+        "name": "Payee ID",
+        "value": "merchant-001",
+        "placement": "Main",
+        "path": [
+          "payee",
+          "id"
+        ]
+      },
+      {
+        "name": "Currency",
+        "value": "EUR",
+        "placement": "Prominent",
+        "path": [
+          "currency"
+        ]
+      },
+      {
+        "name": "Amount",
+        "value": "11.56",
+        "placement": "Prominent",
+        "path": [
+          "amount"
+        ]
+      },
+      {
+        "name": "First payment",
+        "value": "2099-01-01T12:00:00Z",
+        "placement": "Main",
+        "path": [
+          "recurrence",
+          "start_date"
+        ]
+      },
+      {
+        "name": "Last payment",
+        "value": "2099-12-01T12:00:00Z",
+        "placement": "Main",
+        "path": [
+          "recurrence",
+          "end_date"
+        ]
+      },
+      {
+        "name": "Number of payments",
+        "value": "12",
+        "placement": "Main",
+        "path": [
+          "recurrence",
+          "number"
+        ]
+      },
+      {
+        "name": "Payment frequency",
+        "value": "Monthly",
+        "placement": "Main",
+        "path": [
+          "recurrence",
+          "frequency"
+        ]
+      },
+      {
+        "name": "Variable amount",
+        "value": "Yes",
+        "placement": "Main",
+        "path": [
+          "recurrence",
+          "mit_options",
+          "amount_variable"
+        ]
+      },
+      {
+        "name": "Minimum payment amount",
+        "value": "10",
+        "placement": "Main",
+        "path": [
+          "recurrence",
+          "mit_options",
+          "min_amount"
+        ]
+      },
+      {
+        "name": "Maximum payment amount",
+        "value": "9007199254740993.01",
+        "placement": "Main",
+        "path": [
+          "recurrence",
+          "mit_options",
+          "max_amount"
+        ]
+      },
+      {
+        "name": "Total payment amount",
+        "value": "200",
+        "placement": "Main",
+        "path": [
+          "recurrence",
+          "mit_options",
+          "total_amount"
+        ]
+      },
+      {
+        "name": "Initial payment amount",
+        "value": "5",
+        "placement": "Main",
+        "path": [
+          "recurrence",
+          "mit_options",
+          "initial_amount"
+        ]
+      },
+      {
+        "name": "Number of initial payments",
+        "value": "2",
+        "placement": "Main",
+        "path": [
+          "recurrence",
+          "mit_options",
+          "initial_amount_number"
+        ]
+      },
+      {
+        "name": "Annual percentage rate",
+        "value": "0.1234567890123456789",
+        "placement": "Main",
+        "path": [
+          "recurrence",
+          "mit_options",
+          "apr"
+        ]
+      },
+      {
+        "name": "Request started",
+        "value": "2026-11-04T10:00:00Z",
+        "placement": "Details",
+        "path": [
+          "date_time"
+        ]
+      },
+      {
+        "name": "Payee logo",
+        "value": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFUlEQVR4nGNgKPhAGhrVMKph+GoAADKWYBBGgv6DAAAAAElFTkSuQmCC",
+        "placement": "Details",
+        "path": [
+          "payee",
+          "logo"
+        ]
+      },
+      {
+        "name": "Payee website",
+        "value": "https://shop.example",
+        "placement": "Details",
+        "path": [
+          "payee",
+          "website"
+        ]
+      },
+      {
+        "name": "PISP legal name",
+        "value": "Example Payments Ltd",
+        "placement": "Details",
+        "path": [
+          "pisp",
+          "legal_name"
+        ]
+      },
+      {
+        "name": "PISP brand",
+        "value": "Example Payments",
+        "placement": "Details",
+        "path": [
+          "pisp",
+          "brand_name"
+        ]
+      },
+      {
+        "name": "PISP domain",
+        "value": "payments.example",
+        "placement": "Details",
+        "path": [
+          "pisp",
+          "domain_name"
+        ]
+      },
+      {
+        "name": "Estimated amount",
+        "value": "No",
+        "placement": "Details",
+        "path": [
+          "amount_estimated"
+        ]
+      },
+      {
+        "name": "Amount earmarked",
+        "value": "No",
+        "placement": "Details",
+        "path": [
+          "amount_earmarked"
+        ]
+      },
+      {
+        "name": "Instant transfer",
+        "value": "Yes",
+        "placement": "Details",
+        "path": [
+          "sct_inst"
+        ]
+      }
+    ]
+  },
+  "sharingDates": {
+    "origin": "https://verifier.example",
+    "credentials": [
+      {
+        "queryId": "identity",
+        "credentialId": "pid-dates",
+        "title": "PID (SD-JWT VC)",
+        "issuer": "Digital Credentials Issuer",
+        "format": "dc+sd-jwt",
+        "backgroundColor": "#2157A8",
+        "data": {
+          "iat": 1793318400,
+          "exp": 1801094400
+        },
+        "disclosures": [
+          {
+            "path": "iat",
+            "label": "Issued at",
+            "value": 1793318400,
+            "required": false,
+            "selective": false,
+            "selectable": false,
+            "requested": false
+          },
+          {
+            "path": "exp",
+            "label": "Expires",
+            "value": 1801094400,
+            "required": false,
+            "selective": false,
+            "selectable": false,
+            "requested": false
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,22 +1,26 @@
 [
   {
-    "commandPath": ":waltid-services:waltid-issuer-api",
-    "image": "issuer-api"
-  },
-  {
-    "commandPath": ":waltid-services:waltid-verifier-api",
-    "image": "verifier-api"
+    "commandPath": ":waltid-services:waltid-issuer-api2",
+    "image": "issuer-api2"
   },
   {
     "commandPath": ":waltid-services:waltid-verifier-api2",
     "image": "verifier-api2"
   },
   {
-    "commandPath": ":waltid-services:waltid-wallet-api",
-    "image": "wallet-api"
+    "commandPath": ":waltid-services:waltid-wallet-api2",
+    "image": "wallet-api2"
   },
   {
     "commandPath": ":waltid-enterprise-api",
     "image": "waltid-enterprise-api"
+  },
+  {
+    "commandPath": ":waltid-license-server",
+    "image": "license-server"
+  },
+  {
+    "commandPath": ":waltid-license-admin-server",
+    "image": "license-admin-server"
   }
 ]

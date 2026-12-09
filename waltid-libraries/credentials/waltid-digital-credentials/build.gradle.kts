@@ -1,7 +1,3 @@
-@file:OptIn(ExperimentalKotlinGradlePluginApi::class)
-
-import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
-
 plugins {
     id("waltid.multiplatform.library")
     id("waltid.publish.maven")
@@ -12,7 +8,7 @@ plugins {
 group = "id.walt.credentials"
 
 kotlin {
-    js(IR) {
+    js {
         outputModuleName.set("digital-credentials")
     }
 
@@ -23,36 +19,45 @@ kotlin {
             implementation(identityLibs.kotlinx.serialization.cbor)
 
             // Ktor client
-            implementation(identityLibs.bundles.waltid.ktor.client)
+            implementation(identityLibs.ktor.client.core)
+
             // Coroutines
             implementation(identityLibs.kotlinx.coroutines.core)
+
+            // Date functions of the issuance templates
+            implementation(identityLibs.kotlinx.datetime)
 
             // Logging
             implementation(identityLibs.oshai.kotlinlogging)
 
             // walt.id
+            implementation(project(":waltid-libraries:credentials:waltid-credential-mapping"))
             api(project(":waltid-libraries:crypto:waltid-crypto"))
+            api(project(":waltid-libraries:crypto:waltid-crypto2"))
+            api(project(":waltid-libraries:crypto:waltid-jose"))
             api(project(":waltid-libraries:credentials:waltid-w3c-credentials"))
+            api(project(":waltid-libraries:credentials:waltid-credential-key-resolver"))
             api(project(":waltid-libraries:credentials:waltid-mdoc-credentials"))
             api(project(":waltid-libraries:credentials:waltid-mdoc-credentials2"))
             api(project(":waltid-libraries:credentials:waltid-dcql"))
             api(project(":waltid-libraries:sdjwt:waltid-sdjwt"))
             api(project(":waltid-libraries:waltid-did"))
+            implementation(project(":waltid-libraries:crypto:waltid-x509"))
 
-            
+
             implementation(identityLibs.kotlincrypto.hash.sha2)
+        }
+        jvmMain.dependencies {
+            implementation(identityLibs.jaywayjsonpath)
+            implementation(identityLibs.jsonpathkt)
         }
         commonTest.dependencies {
             implementation(kotlin("test"))
             implementation(project(":waltid-libraries:credentials:waltid-digital-credentials-examples"))
-            implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
-        }
-        jvmMain.dependencies {
-            // Ktor client
-            // implementation("io.ktor:ktor-client-okhttp:$ktor_version")
+            implementation(identityLibs.kotlinx.coroutines.test)
         }
         jvmTest.dependencies {
-            implementation("org.slf4j:slf4j-simple:2.0.17")
+            implementation(identityLibs.slf4j.simple)
 
             implementation(identityLibs.junit.jupiter.api)
             implementation(identityLibs.junit.jupiter.params)

@@ -5,7 +5,6 @@ import id.walt.verifier2.data.DcApiAnnexCFlowSetup
 import id.walt.verifier2.data.DcApiAnnexDFlowSetup
 import id.walt.verifier2.data.VerificationSessionSetup
 import id.walt.verifier2.handlers.sessioncreation.VerificationSessionCreationResponse
-import id.walt.verifier2.openapi.Verifier2OpenApiExamples.nestedPresentationRequestWithMultipleClaims
 import io.github.smiley4.ktoropenapi.config.RouteConfig
 import io.ktor.http.*
 
@@ -30,6 +29,8 @@ object VerificationSessionCreateOpenApi {
             - Supports multiple verification policies including signature, revocation, status list, and VICAL validation
             - DCQL query allows requesting specific claims from credentials using JSON path notation
             - Sessions expire after 10 minutes if unused and are retained for 10 years by default
+            - session_usage selects single_attempt (any outcome final), single_success (failures retry), or reusable
+            - session_usage overrides reattemptable; omitting it preserves existing behavior
             - Session status can be tracked via SSE events endpoint
             
             For more information, see: $DOCUMENTATION_URL_PLACEHOLDER
@@ -72,7 +73,7 @@ object VerificationSessionCreateOpenApi {
                     value = Verifier2OpenApiExamples.nestedPresentationRequestW3C
                 }
                 example("[openid4vp-http][w3c vc] DCQL: Nested presentation request with multiple claims") {
-                    value = nestedPresentationRequestWithMultipleClaims
+                    value = Verifier2OpenApiExamples.nestedPresentationRequestWithMultipleClaims
                 }
                 example("[openid4vp-http][w3c vc] DCQL: W3C credential with type values only") {
                     value = Verifier2OpenApiExamples.w3cTypeValues
@@ -88,17 +89,27 @@ object VerificationSessionCreateOpenApi {
                 example("[openid4vp-http][ietf sd-jwt vc] default dc+sd-jwt") {
                     value = Verifier2OpenApiExamples.openid4vpHttpSdJwtVcDefault
                 }
+                example("[openid4vp-http][ietf sd-jwt vc] expiration_duration") {
+                    value = Verifier2OpenApiExamples.openid4vpHttpSdJwtVcExpirationDuration
+                }
+                example("[openid4vp-http][ietf sd-jwt vc] expiration_date") {
+                    value = Verifier2OpenApiExamples.openid4vpHttpSdJwtVcExpirationDate
+                }
                 example("[openid4vp-http][ietf sd-jwt vc] basic w3c policies (signature, expiration, not-before, allowed-issuer, regex)") {
                     value = Verifier2OpenApiExamples.openid4vpHttpSdJwtVcBasic
                 }
                 example("[openid4vp-http][ietf sd-jwt vc] presentation policies (dc+sd-jwt/*)") {
                     value = Verifier2OpenApiExamples.openid4vpHttpSdJwtVcPresentation
                 }
+                example("[openid4vp-http][ietf sd-jwt vc] transaction_data payment authorization") {
+                    value = Verifier2OpenApiExamples.openid4vpHttpSdJwtVcTransactionData
+                }
 
                 // ISO Examples
 
                 example("[openid4vp-http][sd-jwt pid]") { value = CrossDeviceFlowSetup.EXAMPLE_SDJWT_PID }
-                example("[openid4vp-http][iso pid]") { value = CrossDeviceFlowSetup.EXAMPLE_ISO_PID }
+                example("[openid4vp-http][iso pid]") { value = CrossDeviceFlowSetup.EXAMPLE_EUDI_PID }
+                example("[openid4vp-http][sd-jwt or iso pid]") { value = CrossDeviceFlowSetup.EXAMPLE_SDJWT_OR_ISO_PID }
                 example("[openid4vp-http][iso mdl & photo-id]") { value = CrossDeviceFlowSetup.EXAMPLE_MDL_OR_PHOTOID }
                 example("[openid4vp-http][iso mdl] credential status for TokenStatusList") {
                     value = Verifier2OpenApiExamples.openid4vpHttpMdocCredentialStatusTokenStatusList
@@ -114,6 +125,18 @@ object VerificationSessionCreateOpenApi {
                 example("[openid4vp-dc_api][iso mdl] signed & encrypted") { value = DcApiAnnexDFlowSetup.EXAMPLE_SIGNED_ENCRYPTED_MDL }
                 example("[openid4vp-dc_api][iso photo-id] signed & encrypted") { value = DcApiAnnexDFlowSetup.EX_SIGNED_ENCRYPTED_PHOTOID }
                 example("[openid4vp-dc_api][iso pid] signed & encrypted") { value = DcApiAnnexDFlowSetup.EXAMPLE_SIGNED_ENCRYPTED_PID }
+                example("[openid4vp-dc_api][sd-jwt demo payment] urn:eudi:sca:payment:1") {
+                    value = Verifier2OpenApiExamples.openid4vpDcApiSdJwtScaPayment
+                }
+                example("[openid4vp-dc_api][sd-jwt scheduled payment] urn:eudi:sca:payment:1") {
+                    value = Verifier2OpenApiExamples.openid4vpDcApiSdJwtScheduledScaPayment
+                }
+                example("[openid4vp-dc_api][sd-jwt recurring payment] urn:eudi:sca:payment:1") {
+                    value = Verifier2OpenApiExamples.openid4vpDcApiSdJwtRecurringScaPayment
+                }
+                example("[openid4vp-dc_api][sca + age] urn:eudi:sca:payment:1") {
+                    value = Verifier2OpenApiExamples.openid4vpDcApiScaPaymentCardAndAgeVerificationScaPayment
+                }
 
                 // Annex-C examples
                 example("[iso-18013-7-dc_api][iso mdl]") { value = DcApiAnnexCFlowSetup.EXTENDED_MDL_EXAMPLE }

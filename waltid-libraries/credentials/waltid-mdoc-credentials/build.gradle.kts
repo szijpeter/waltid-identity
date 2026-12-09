@@ -20,12 +20,15 @@ kotlin {
             implementation(kotlin("test"))
         }
         jvmMain.dependencies {
-            implementation("org.cose:cose-java:1.1.1-WALT-SNAPSHOT")
+            implementation(identityLibs.java.cose.get().copy()) {
+                // COSE uses Lombok during its own compilation.
+                exclude(group = "org.projectlombok", module = "lombok")
+            }
         }
         jvmTest.dependencies {
             implementation(identityLibs.bouncycastle.prov)
             implementation(identityLibs.bouncycastle.pkix)
-            implementation("io.mockk:mockk:1.13.16")
+            implementation(identityLibs.mockk)
 
             implementation(kotlin("reflect"))
 
@@ -35,7 +38,7 @@ kotlin {
             //implementation("at.asitplus.wallet:mobiledrivinglicence:1.2.0")
         }
         jsMain.dependencies {
-            implementation(npm("cose-js", "0.9.0"))
+            implementation(npm("cose-js", identityLibs.versions.cose.js.get()))
         }
     }
 }

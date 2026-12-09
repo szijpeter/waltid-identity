@@ -1,33 +1,340 @@
 name: gradle-ios
-description: gradle-ios
+description: Run selected iOS build and test phases with the workflow's Xcode toolchain
 inputs:
   waltid-directory:
     description: 'Path waltid-identity directory'
     required: false
-    type: string
     default: '.'
+  simulator-destination:
+    description: 'xcodebuild simulator destination for iOS app tests'
+    required: true
+  collect-test-diagnostics:
+    description: 'Verbose Xcode diagnostics: never or on-failure; ordinary results and attachments are retained'
+    required: false
+    default: 'never'
+  run-ios-simulator-tests:
+    description: 'Run Gradle iosSimulatorArm64Test'
+    required: false
+    default: 'true'
+  run-wallet-sdk-tests:
+    description: 'Run real WalletCore-to-Swift package projections on iOS Simulator'
+    required: false
+    default: 'false'
+  wallet-core-artifact:
+    description: 'Restored release artifact directory to verify and reuse for WalletSDK bridge tests'
+    required: false
+    default: ''
+  test-products-artifact:
+    description: 'Verified app test-products artifact directory; empty builds the selected demo locally'
+    required: false
+    default: ''
+  run-native-demo-tests:
+    description: 'Run native iOS WalletSDK demo tests'
+    required: false
+    default: 'true'
+  run-compose-demo-tests:
+    description: 'Run Compose iOS demo tests'
+    required: false
+    default: 'true'
+  # One flag per demo: each check builds that demo's app and extension, so it belongs in the job whose
+  # build is already warm for that project.
+  run-native-identity-document-provider-checks:
+    description: 'Build the native demo document provider extension and verify its built configuration'
+    required: false
+    default: 'false'
+  run-compose-identity-document-provider-checks:
+    description: 'Build the Compose demo document provider extension and verify its built configuration'
+    required: false
+    default: 'false'
+  collect-test-reports:
+    description: 'Collect reports here; set false when the caller reports outside the test deadline'
+    required: false
+    default: 'true'
+  test-report-job-name:
+    description: 'Job name to associate with the published iOS JUnit report'
+    required: false
+    default: 'gradle'
+  test-report-check-name:
+    description: 'Check name for the published iOS JUnit report'
+    required: false
+    default: 'iOS Test Report'
+  test-report-require-tests:
+    description: 'Require reports containing tests for selected test suites'
+    required: false
+    default: 'true'
+  test-result-artifact-name:
+    description: 'Artifact name used when uploading failing iOS test results'
+    required: false
+    default: 'ios-integration-test-results'
 runs:
   using: "composite"
   steps:
     - name: Configure iOS build environment
-      uses: walt-id/waltid-identity/.github/actions/ios-build-setup@6eb327cce1c4d04e3e84caac9695cfda9f7ad66a
+      if: ${{ inputs.test-products-artifact == '' || inputs.run-ios-simulator-tests == 'true' || inputs.run-wallet-sdk-tests == 'true' || inputs.run-native-identity-document-provider-checks == 'true' || inputs.run-compose-identity-document-provider-checks == 'true' }}
+      uses: ./waltid-identity/.github/actions/ios-build-setup
       with:
         gradle-properties-path: '${{ inputs.waltid-directory }}/gradle.properties'
 
-    - name: Install CocoaPods dependencies for iOS libraries
+    - name: Compile iOS targets
+      if: ${{ inputs.run-ios-simulator-tests == 'true' }}
       working-directory: ${{ inputs.waltid-directory }}
+      shell: bash
+      run: exec ./gradlew :waltid-libraries:crypto:waltid-crypto:compileKotlinIosSimulatorArm64
+
+    - name: Cleanup simulators before tests
+      if: ${{ inputs.run-ios-simulator-tests == 'true' || inputs.run-wallet-sdk-tests == 'true' || inputs.run-native-demo-tests == 'true' || inputs.run-compose-demo-tests == 'true' }}
       shell: bash
       run: |
-        ./gradlew podInstall --info
+        echo "Shutting down running simulators..."
+        xcrun simctl shutdown all || true
+        echo "Available simulators:"
+        xcrun simctl list devices | grep "iPhone"
 
-    - name: Build iOS simulator frameworks (ARM64)
+    - name: Execute iOS simulator tests
+      if: ${{ inputs.run-ios-simulator-tests == 'true' }}
+      id: ios_simulator_tests
+      continue-on-error: true
       working-directory: ${{ inputs.waltid-directory }}
       shell: bash
-      run: ./gradlew clean linkPodDebugFrameworkIosSimulatorArm64
+      run: exec ./gradlew iosSimulatorArm64Test
 
-    - name: Execute iOS simulator tests (ARM64)
+    - name: Require portable Kotlin simulator test results
+      if: ${{ always() && inputs.run-ios-simulator-tests == 'true' }}
       working-directory: ${{ inputs.waltid-directory }}
+      shell: bash
+      run: python3 .github/scripts/mobile-ci/verify_platform_test_results.py --platform ios-simulator
+
+    # A provider extension that is not embedded, or disagrees with its host about App Group, Keychain
+    # group or doctypes, is invisible to iOS and fails no build - only an on-device presentation.
+    - name: Verify native iOS identity document provider
+      if: ${{ inputs.run-native-identity-document-provider-checks == 'true' }}
+      id: native_identity_document_provider_checks
+      continue-on-error: true
       shell: bash
       run: |
-        ./gradlew :waltid-libraries:crypto:waltid-crypto-ios:iosSimulatorArm64Test --info
-        ./gradlew :waltid-libraries:sdjwt:waltid-sdjwt-ios:iosSimulatorArm64Test --info
+        exec python3 "${{ github.workspace }}/${{ inputs.waltid-directory }}/.github/scripts/mobile-ci/run-ios-phase.py" \
+          --output-dir "${{ github.workspace }}/ios-ci-logs" native-provider \
+          "${{ inputs.waltid-directory }}/.github/scripts/mobile-ci/verify-ios-identity-document-provider.sh" \
+          --project-dir "${{ inputs.waltid-directory }}/waltid-applications/waltid-wallet-demo-ios/iosApp" \
+          --destination "${{ inputs.simulator-destination }}" \
+          --derived-data /tmp/xcode-derived \
+          --app-group group.id.walt.wallet.native \
+          --keychain-group-suffix id.walt.wallet.native.shared \
+          --app-bundle-id id.walt.wallet.native \
+          --appex-bundle-id id.walt.wallet.native.identitydocumentprovider \
+          --development-team 9BB78CFW7Y \
+          --build-setting OVERRIDE_KOTLIN_BUILD_IDE_SUPPORTED=YES
+
+    - name: Verify Compose iOS identity document provider
+      if: ${{ inputs.run-compose-identity-document-provider-checks == 'true' }}
+      id: compose_identity_document_provider_checks
+      continue-on-error: true
+      shell: bash
+      run: |
+        exec python3 "${{ github.workspace }}/${{ inputs.waltid-directory }}/.github/scripts/mobile-ci/run-ios-phase.py" \
+          --output-dir "${{ github.workspace }}/ios-ci-logs" compose-provider \
+          "${{ inputs.waltid-directory }}/.github/scripts/mobile-ci/verify-ios-identity-document-provider.sh" \
+          --project-dir "${{ inputs.waltid-directory }}/waltid-applications/waltid-wallet-demo-compose/iosApp" \
+          --destination "${{ inputs.simulator-destination }}" \
+          --derived-data /tmp/xcode-derived-compose \
+          --app-group group.id.walt.wallet.compose \
+          --keychain-group-suffix id.walt.wallet.compose.shared \
+          --app-bundle-id id.walt.wallet.compose \
+          --appex-bundle-id id.walt.wallet.compose.identitydocumentprovider \
+          --development-team 9BB78CFW7Y \
+          --build-setting "GRADLE_OPTS=${GRADLE_OPTS:-} -Dorg.gradle.daemon=false"
+
+    - name: Execute WalletSDK package bridge tests
+      if: ${{ inputs.run-wallet-sdk-tests == 'true' }}
+      id: wallet_sdk_tests
+      continue-on-error: true
+      shell: bash
+      env:
+        XCODE_TEST_DIAGNOSTICS: ${{ inputs.collect-test-diagnostics }}
+      run: |
+        exec python3 "${{ github.workspace }}/${{ inputs.waltid-directory }}/.github/scripts/mobile-ci/run-ios-phase.py" \
+          --output-dir "${{ github.workspace }}/ios-ci-logs" wallet-sdk-bridge \
+          "${{ inputs.waltid-directory }}/.github/scripts/mobile-ci/run-ios-wallet-sdk-tests.sh" \
+          "${{ inputs.simulator-destination }}" "${{ inputs.wallet-core-artifact }}"
+
+    - name: Upload WalletSDK bridge discovery evidence
+      if: ${{ always() && inputs.run-wallet-sdk-tests == 'true' && steps.wallet_sdk_tests.outcome != 'skipped' }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: wallet-sdk-bridge-${{ inputs.test-result-artifact-name }}
+        path: |
+          ${{ inputs.waltid-directory }}/build/proximity-tests/swift-bridge.*/*.json
+          ${{ inputs.waltid-directory }}/build/proximity-tests/swift-bridge.*/*.xml
+          ${{ inputs.waltid-directory }}/build/proximity-tests/swift-bridge.*/*.log
+        if-no-files-found: error
+        retention-days: 7
+
+    - name: Execute iOS demo app integration tests
+      if: ${{ inputs.run-native-demo-tests == 'true' }}
+      id: ios_demo_app_tests
+      continue-on-error: true
+      working-directory: ${{ inputs.waltid-directory }}/waltid-applications/waltid-wallet-demo-ios/iosApp
+      shell: bash
+      env:
+        XCODE_TEST_DIAGNOSTICS: ${{ inputs.collect-test-diagnostics }}
+        TEST_PRODUCTS_ARTIFACT: ${{ inputs.test-products-artifact }}
+      run: |
+        exec python3 "${{ github.workspace }}/${{ inputs.waltid-directory }}/.github/scripts/mobile-ci/run-ios-phase.py" \
+          --output-dir "${{ github.workspace }}/ios-ci-logs" native-demo \
+          bash -e -o pipefail <<'TESTS'
+        IFS=, read -r platform device os extra <<< "${{ inputs.simulator-destination }}"
+        if [[ "$platform" != 'platform=iOS Simulator' || "$device" != name=?* || "$os" != OS=[0-9]* || -n "$extra" ]]; then
+          echo "::error::Native tests require a device-type name and explicit iOS version"
+          exit 1
+        fi
+        simulator=$(xcrun simctl create 'Native wallet CI' "${device#name=}" "iOS ${os#OS=}")
+        cleanup() {
+          test_status=$?
+          xcrun simctl delete "$simulator" || {
+            cleanup_status=$?
+            echo "::error::Failed to remove native test simulator"
+            (( test_status != 0 )) || test_status=$cleanup_status
+          }
+          exit "$test_status"
+        }
+        trap cleanup EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        # Finish cold startup before XCTest starts its application-launch deadline.
+        xcrun simctl bootstatus "$simulator" -b
+
+        if [[ -n "$TEST_PRODUCTS_ARTIFACT" ]]; then
+          python3 "${{ github.workspace }}/${{ inputs.waltid-directory }}/.github/scripts/mobile-ci/ios-test-products.py" \
+            verify --demo native --artifact-dir "$TEST_PRODUCTS_ARTIFACT"
+          test_build=(test-without-building -testProductsPath "$TEST_PRODUCTS_ARTIFACT/native.xctestproducts")
+        else
+          test_build=(test -project iosApp.xcodeproj -scheme iosApp -configuration Debug
+            -derivedDataPath /tmp/xcode-derived OVERRIDE_KOTLIN_BUILD_IDE_SUPPORTED=YES)
+        fi
+        xcodebuild "${test_build[@]}" -collect-test-diagnostics "$XCODE_TEST_DIAGNOSTICS" \
+          -destination "platform=iOS Simulator,id=$simulator" \
+          -skip-testing:iosAppEnterpriseTests \
+          -skip-testing:iosAppUITests/WalletProviderJourneyTests \
+          -skip-testing:iosAppUITests/BatchIssuanceE2ETests \
+          -skip-testing:iosAppUITests/PublicDemoBackendE2ETests/testScaPaymentWithNativeAuthorization \
+          -skip-testing:iosAppUITests/PublicDemoBackendE2ETests/testCredentialStatusLifecycleWithPublicAndControlledIssuers \
+          -skip-testing:iosAppUITests/PublicDemoBackendE2ETests/testControlledStatusIssuanceAndRevocation \
+          -skip-testing:iosAppTests/WalletVisualTests \
+          -resultBundlePath TestResults \
+          -enableCodeCoverage NO \
+          -parallel-testing-enabled NO
+        TESTS
+
+    - name: Execute Compose iOS demo app tests
+      if: ${{ inputs.run-compose-demo-tests == 'true' }}
+      id: compose_ios_demo_app_tests
+      continue-on-error: true
+      working-directory: ${{ inputs.waltid-directory }}/waltid-applications/waltid-wallet-demo-compose/iosApp
+      shell: bash
+      env:
+        XCODE_TEST_DIAGNOSTICS: ${{ inputs.collect-test-diagnostics }}
+        TEST_PRODUCTS_ARTIFACT: ${{ inputs.test-products-artifact }}
+      run: |
+        exec python3 "${{ github.workspace }}/${{ inputs.waltid-directory }}/.github/scripts/mobile-ci/run-ios-phase.py" \
+          --output-dir "${{ github.workspace }}/ios-ci-logs" compose-demo \
+          bash -e -o pipefail <<'TESTS'
+        # Workflow destinations specify the device-type name and an explicit iOS version.
+        IFS=, read -r platform device os extra <<< "${{ inputs.simulator-destination }}"
+        if [[ "$platform" != 'platform=iOS Simulator' || "$device" != name=?* || "$os" != OS=[0-9]* || -n "$extra" ]]; then
+          echo "::error::Compose tests require a device-type name and explicit iOS version"
+          exit 1
+        fi
+        simulator=$(xcrun simctl create 'Compose wallet CI' "${device#name=}" "iOS ${os#OS=}")
+        cleanup() {
+          test_status=$?
+          xcrun simctl delete "$simulator" || {
+            cleanup_status=$?
+            echo "::error::Failed to remove Compose test simulator"
+            (( test_status != 0 )) || test_status=$cleanup_status
+          }
+          exit "$test_status"
+        }
+        trap cleanup EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        xcrun simctl bootstatus "$simulator" -b
+
+        if [[ -n "$TEST_PRODUCTS_ARTIFACT" ]]; then
+          python3 "${{ github.workspace }}/${{ inputs.waltid-directory }}/.github/scripts/mobile-ci/ios-test-products.py" \
+            verify --demo compose --artifact-dir "$TEST_PRODUCTS_ARTIFACT"
+          test_build=(test-without-building -testProductsPath "$TEST_PRODUCTS_ARTIFACT/compose.xctestproducts")
+        else
+          test_build=(test -project iosApp.xcodeproj -scheme iosApp -configuration Debug
+            -derivedDataPath /tmp/xcode-derived-compose "GRADLE_OPTS=${GRADLE_OPTS:-} -Dorg.gradle.daemon=false")
+        fi
+        xcodebuild "${test_build[@]}" -collect-test-diagnostics "$XCODE_TEST_DIAGNOSTICS" \
+          -skip-testing:iosAppUITests/WalletProviderJourneyTests \
+          -skip-testing:iosAppUITests/BatchIssuanceE2ETests \
+          -skip-testing:iosAppUITests/PublicDemoBackendE2ETests/testScaPaymentWithNativeAuthorization \
+          -skip-testing:iosAppUITests/PublicDemoBackendE2ETests/testCredentialStatusLifecycleWithPublicAndControlledIssuers \
+          -skip-testing:iosAppUITests/PublicDemoBackendE2ETests/testControlledStatusIssuanceAndRevocation \
+          -destination "platform=iOS Simulator,id=$simulator" \
+          -resultBundlePath TestResults \
+          -enableCodeCoverage NO \
+          -parallel-testing-enabled NO
+        TESTS
+
+    - name: Collect and publish iOS test reports
+      if: ${{ always() && inputs.collect-test-reports == 'true' && (inputs.run-ios-simulator-tests == 'true' || inputs.run-wallet-sdk-tests == 'true' || inputs.run-native-demo-tests == 'true' || inputs.run-compose-demo-tests == 'true') }}
+      uses: ./waltid-identity/.github/actions/ios-test-reports
+      with:
+        waltid-directory: ${{ inputs.waltid-directory }}
+        run-native-demo-tests: ${{ inputs.run-native-demo-tests }}
+        run-compose-demo-tests: ${{ inputs.run-compose-demo-tests }}
+        test-report-job-name: ${{ inputs.test-report-job-name }}
+        test-report-check-name: ${{ inputs.test-report-check-name }}
+        test-report-require-tests: ${{ inputs.test-report-require-tests }}
+
+    - name: Cleanup simulators after tests
+      if: ${{ always() && (inputs.run-ios-simulator-tests == 'true' || inputs.run-wallet-sdk-tests == 'true' || inputs.run-native-demo-tests == 'true' || inputs.run-compose-demo-tests == 'true') }}
+      shell: bash
+      run: |
+        echo "Shutting down all simulators..."
+        xcrun simctl shutdown all || true
+
+    - name: Upload iOS test results
+      if: always() && (failure() || steps.wallet_sdk_tests.outcome == 'failure' || steps.ios_simulator_tests.outcome == 'failure' || steps.ios_demo_app_tests.outcome == 'failure' || steps.compose_ios_demo_app_tests.outcome == 'failure')
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.test-result-artifact-name }}
+        path: |
+          ${{ inputs.waltid-directory }}/build/ios-test-reports/**
+          ${{ inputs.waltid-directory }}/**/*.xcresult
+          /tmp/xcode-derived/Logs/Test/**/*.xcresult
+          ${{ inputs.waltid-directory }}/**/build/test-results/**
+        retention-days: 7
+
+    - name: Fail if iOS tests failed
+      if: ${{ always() && (inputs.run-ios-simulator-tests == 'true' || inputs.run-wallet-sdk-tests == 'true' || inputs.run-native-demo-tests == 'true' || inputs.run-compose-demo-tests == 'true' || inputs.run-native-identity-document-provider-checks == 'true' || inputs.run-compose-identity-document-provider-checks == 'true') }}
+      shell: bash
+      run: |
+        failed=()
+
+        if [[ "${{ inputs.run-wallet-sdk-tests }}" == "true" && "${{ steps.wallet_sdk_tests.outcome }}" != "success" ]]; then
+          failed+=("WalletSDK package bridge tests")
+        fi
+
+        if [[ "${{ inputs.run-ios-simulator-tests }}" == "true" && "${{ steps.ios_simulator_tests.outcome }}" == "failure" ]]; then
+          failed+=("iosSimulatorArm64Test")
+        fi
+        if [[ "${{ inputs.run-native-identity-document-provider-checks }}" == "true" && "${{ steps.native_identity_document_provider_checks.outcome }}" == "failure" ]]; then
+          failed+=("native identity document provider configuration")
+        fi
+        if [[ "${{ inputs.run-compose-identity-document-provider-checks }}" == "true" && "${{ steps.compose_identity_document_provider_checks.outcome }}" == "failure" ]]; then
+          failed+=("Compose identity document provider configuration")
+        fi
+        if [[ "${{ inputs.run-native-demo-tests }}" == "true" && "${{ steps.ios_demo_app_tests.outcome }}" == "failure" ]]; then
+          failed+=("native iOS demo app tests")
+        fi
+        if [[ "${{ inputs.run-compose-demo-tests }}" == "true" && "${{ steps.compose_ios_demo_app_tests.outcome }}" == "failure" ]]; then
+          failed+=("Compose iOS demo app tests")
+        fi
+        if (( ${#failed[@]} > 0 )); then
+          printf '::error::iOS test step(s) failed: %s\n' "${failed[*]}"
+          exit 1
+        fi

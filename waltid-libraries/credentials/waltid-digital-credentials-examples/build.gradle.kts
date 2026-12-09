@@ -1,7 +1,3 @@
-@file:OptIn(ExperimentalKotlinGradlePluginApi::class)
-
-import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
-
 plugins {
     id("waltid.multiplatform.library")
     id("waltid.publish.maven")
@@ -12,7 +8,11 @@ group = "id.walt.credentials"
 
 
 kotlin {
-    js(IR) {
+    compilerOptions {
+        allWarningsAsErrors.set(true)
+    }
+
+    js {
         outputModuleName.set("digital-credentials-examples")
     }
 
@@ -47,14 +47,14 @@ kotlin {
         }
         commonTest.dependencies {
             implementation(kotlin("test"))
-            implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+            implementation(identityLibs.kotlinx.coroutines.test)
         }
         jvmMain.dependencies {
             // Ktor client
             // implementation("io.ktor:ktor-client-okhttp:$ktor_version")
         }
         jvmTest.dependencies {
-            implementation("org.slf4j:slf4j-simple:2.0.17")
+            implementation(identityLibs.slf4j.simple)
         }
     }
 }

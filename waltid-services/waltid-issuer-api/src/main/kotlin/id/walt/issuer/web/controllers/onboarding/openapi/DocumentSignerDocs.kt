@@ -1,12 +1,58 @@
 package id.walt.issuer.web.controllers.onboarding.openapi
 
-import id.walt.issuer.services.onboarding.models.DocumentSignerOnboardingRequest
-import id.walt.issuer.services.onboarding.models.DocumentSignerOnboardingResponse
+import id.walt.issuer.ExampleCertificate
+import id.walt.issuer.services.onboarding.models.*
 import io.github.smiley4.ktoropenapi.config.RequestConfig
 import io.github.smiley4.ktoropenapi.config.ResponsesConfig
 import kotlinx.serialization.json.Json
+import kotlin.time.Duration.Companion.days
 
 object DocumentSignerDocs {
+    val iaCaKeyJwk = IACADocs.response.iacaKey.toString()
+    val iaCaPem = IACADocs.response.certificatePEM
+    private val iacaSigner = IACASignerData(IACADocs.response.iacaKey, iaCaPem)
+    private val issuer = Json.encodeToString(iacaSigner)
+    private val issuerUri = requireNotNull(IACADocs.response.certificateData.issuerAlternativeNameConf.uri)
+    private val signer = ExampleCertificate("onboarding-signer")
+    internal val response = DocumentSignerOnboardingResponse(
+        documentSignerKey = signer.key,
+        certificatePEM = signer.pem,
+        certificateData = DocumentSignerCertificateData(
+            country = signer.country,
+            commonName = signer.commonName,
+            notBefore = signer.data.validity.notBefore,
+            notAfter = signer.data.validity.notAfter,
+            crlDistributionPointUri = signer.crlUri,
+        ),
+        certificateValidationResult = emptyList(),
+    )
+
+    internal val localRequest = DocumentSignerOnboardingRequest(
+        iacaSigner = iacaSigner,
+        certificateData = DocumentSignerCertificateRequestData(
+            country = signer.country,
+            commonName = signer.commonName,
+            crlDistributionPointUri = response.certificateData.crlDistributionPointUri,
+            issuerUri = issuerUri,
+        ),
+    )
+
+    private val greekIssuer = IACADocs.greekIssuer
+    internal val allFieldsRequest = DocumentSignerOnboardingRequest(
+        iacaSigner = IACASignerData(greekIssuer.key, greekIssuer.pem),
+        certificateData = DocumentSignerCertificateRequestData(
+            country = greekIssuer.country,
+            commonName = "Το καλυτερότερο παράρτημα του Υπουργείου Μεταφορών",
+            crlDistributionPointUri = "https://crl.gov.gr/ds.crl",
+            stateOrProvinceName = greekIssuer.stateOrProvinceName,
+            organizationName = greekIssuer.organizationName,
+            localityName = "Χολαργός",
+            notBefore = greekIssuer.data.validity.notBefore,
+            notAfter = greekIssuer.data.validity.notBefore + 365.days,
+            issuerUri = greekIssuer.issuerUri,
+            issuerEmailAddress = greekIssuer.issuerEmail,
+        ),
+    )
 
     fun requestConfig(): RequestConfig.() -> Unit = {
         body<DocumentSignerOnboardingRequest> {
@@ -19,39 +65,7 @@ object DocumentSignerDocs {
             example(
                 name = "Required data fields & local secp256r1 JWK signing key"
             ) {
-                value = Json.decodeFromString<DocumentSignerOnboardingRequest>(
-                    """
-                    {
-                        "iacaSigner": {
-                            "certificateData": {
-                                "country": "US",
-                                "commonName": "Example IACA",
-                                "notBefore": "2025-05-28T12:23:01Z",
-                                "notAfter": "2040-05-24T12:23:01Z",
-                                "issuerAlternativeNameConf": {
-                                    "uri": "https://iaca.example.com"
-                                }
-                            },
-                            "iacaKey": {
-                                "type": "jwk",
-                                "jwk": {
-                                    "kty": "EC",
-                                    "crv": "P-256",
-                                    "kid": "R_E_QZ-Ea6etoAdWfUHSjjexRYz447ffnnfIO9kxn_Y",
-                                    "x": "n_b1GmZTSEhioK3z8MGqcb7nxXqyjFaLR-OfKOnspwU",
-                                    "y": "nGRVvuHTtEAZ1HjgdLaLZnYxrkiRV_e4V2Wz0qVWa-M",
-                                    "d": "u-UvsghdzpSXv5HmG5ngvm4Dv8yyRYw9fKA6mdp1KWs"
-                                }
-                            }
-                        },
-                        "certificateData": {
-                            "country": "US",
-                            "commonName": "Example DS",
-                            "crlDistributionPointUri": "https://iaca.example.com/crl"
-                        }
-                    }
-                """.trimIndent()
-                )
+                value = localRequest
             }
 
             example(
@@ -60,34 +74,14 @@ object DocumentSignerDocs {
                 value = Json.decodeFromString<DocumentSignerOnboardingRequest>(
                     """
                     {
-                        "iacaSigner": {
-                            "certificateData": {
-                                "country": "US",
-                                "commonName": "Example IACA",
-                                "notBefore": "2025-05-28T12:23:01Z",
-                                "notAfter": "2040-05-24T12:23:01Z",                                
-                                "issuerAlternativeNameConf": {
-                                    "uri": "https://iaca.example.com"
-                                }
-                            },
-                            "iacaKey": {
-                                "type": "jwk",
-                                "jwk": {
-                                    "kty": "EC",
-                                    "crv": "P-256",
-                                    "kid": "R_E_QZ-Ea6etoAdWfUHSjjexRYz447ffnnfIO9kxn_Y",
-                                    "x": "n_b1GmZTSEhioK3z8MGqcb7nxXqyjFaLR-OfKOnspwU",
-                                    "y": "nGRVvuHTtEAZ1HjgdLaLZnYxrkiRV_e4V2Wz0qVWa-M",
-                                    "d": "u-UvsghdzpSXv5HmG5ngvm4Dv8yyRYw9fKA6mdp1KWs"
-                                }
-                            }
-                        },
+                        "iacaSigner": $issuer,
                         "certificateData": {
                             "country": "US",
                             "commonName": "Example DS",
                             "crlDistributionPointUri": "https://iaca.example.com/crl",
-                            "notBefore": "2026-01-01T00:00:00Z",
-                            "notAfter": "2027-01-01T00:00:00Z"
+                            "notBefore": "${signer.data.validity.notBefore}",
+                            "notAfter": "${signer.data.validity.notAfter}",
+                            "issuerUri": "$issuerUri"
                         }
                     }
                 """.trimIndent()
@@ -97,48 +91,7 @@ object DocumentSignerDocs {
             example(
                 name = "All data fields & local secp256r1 JWK signing key"
             ) {
-                value = Json.decodeFromString<DocumentSignerOnboardingRequest>(
-                    """
-                    {
-                        "iacaSigner": {
-                            "certificateData": {
-                                "country": "GR",
-                                "commonName": "Η καλυτερότερη αρχή πιστοποίησης στον κόσμο",
-                                "issuerAlternativeNameConf": {
-                                    "email": "iaca@gov.gr",
-                                    "uri": "https://iaca.gov.gr"
-                                },
-                                "stateOrProvinceName": "Αττική",
-                                "organizationName": "Υπουργείο Μεταφορών",
-                                "notBefore": "2026-01-01T00:00:00Z",
-                                "notAfter": "2040-05-01T00:00:00Z",
-                                "crlDistributionPointUri": "https://crl.gov.gr/iaca.crl"
-                            },
-                            "iacaKey": {
-                                "type": "jwk",
-                                "jwk": {
-                                    "kty": "EC",
-                                    "d": "u-UvsghdzpSXv5HmG5ngvm4Dv8yyRYw9fKA6mdp1KWs",
-                                    "crv": "P-256",
-                                    "kid": "R_E_QZ-Ea6etoAdWfUHSjjexRYz447ffnnfIO9kxn_Y",
-                                    "x": "n_b1GmZTSEhioK3z8MGqcb7nxXqyjFaLR-OfKOnspwU",
-                                    "y": "nGRVvuHTtEAZ1HjgdLaLZnYxrkiRV_e4V2Wz0qVWa-M"
-                                }
-                            }
-                        },
-                        "certificateData": {
-                            "country": "GR",
-                            "commonName": "Το καλυτερότερο παράρτημα του Υπουργείου Μεταφορών",
-                            "crlDistributionPointUri": "https://crl.gov.gr/ds.crl",
-                            "stateOrProvinceName": "Αττική",
-                            "organizationName": "Υπουργείο Μεταφορών",
-                            "localityName": "Χολαργός",
-                            "notBefore": "2026-01-01T00:00:10Z",
-                            "notAfter": "2026-06-01T00:00:00Z"
-                        }
-                    }
-                """.trimIndent()
-                )
+                value = allFieldsRequest
             }
 
             example(
@@ -147,32 +100,12 @@ object DocumentSignerDocs {
                 value = Json.decodeFromString<DocumentSignerOnboardingRequest>(
                     """
                     {
-                        "iacaSigner": {
-                            "certificateData": {
-                                "country": "US",
-                                "commonName": "Example IACA",
-                                "notBefore": "2025-05-28T12:23:01Z",
-                                "notAfter": "2040-05-24T12:23:01Z",                                
-                                "issuerAlternativeNameConf": {
-                                    "uri": "https://iaca.example.com"
-                                }
-                            },
-                            "iacaKey": {
-                                "type": "jwk",
-                                "jwk": {
-                                    "kty": "EC",
-                                    "crv": "P-256",
-                                    "kid": "R_E_QZ-Ea6etoAdWfUHSjjexRYz447ffnnfIO9kxn_Y",
-                                    "x": "n_b1GmZTSEhioK3z8MGqcb7nxXqyjFaLR-OfKOnspwU",
-                                    "y": "nGRVvuHTtEAZ1HjgdLaLZnYxrkiRV_e4V2Wz0qVWa-M",
-                                    "d": "u-UvsghdzpSXv5HmG5ngvm4Dv8yyRYw9fKA6mdp1KWs"
-                                }
-                            }
-                        },
+                        "iacaSigner": $issuer,
                         "certificateData": {
                             "country": "US",
                             "commonName": "Example DS",
-                            "crlDistributionPointUri": "https://iaca.example.com/crl"
+                            "crlDistributionPointUri": "https://iaca.example.com/crl",
+                            "issuerUri": "$issuerUri"
                         },
                         "ecKeyGenRequestParams": {
                             "backend": "tse",
@@ -195,32 +128,12 @@ object DocumentSignerDocs {
                 value = Json.decodeFromString<DocumentSignerOnboardingRequest>(
                     """
                     {
-                        "iacaSigner": {
-                            "certificateData": {
-                                "country": "US",
-                                "commonName": "Example IACA",
-                                "notBefore": "2025-05-28T12:23:01Z",
-                                "notAfter": "2040-05-24T12:23:01Z",                                
-                                "issuerAlternativeNameConf": {
-                                    "uri": "https://iaca.example.com"
-                                }
-                            },
-                            "iacaKey": {
-                                "type": "jwk",
-                                "jwk": {
-                                    "kty": "EC",
-                                    "crv": "P-256",
-                                    "kid": "R_E_QZ-Ea6etoAdWfUHSjjexRYz447ffnnfIO9kxn_Y",
-                                    "x": "n_b1GmZTSEhioK3z8MGqcb7nxXqyjFaLR-OfKOnspwU",
-                                    "y": "nGRVvuHTtEAZ1HjgdLaLZnYxrkiRV_e4V2Wz0qVWa-M",
-                                    "d": "u-UvsghdzpSXv5HmG5ngvm4Dv8yyRYw9fKA6mdp1KWs"
-                                }
-                            }
-                        },
+                        "iacaSigner": $issuer,
                         "certificateData": {
                             "country": "US",
                             "commonName": "Example DS",
-                            "crlDistributionPointUri": "https://iaca.example.com/crl"
+                            "crlDistributionPointUri": "https://iaca.example.com/crl",
+                            "issuerUri": "$issuerUri"
                         },
                         "ecKeyGenRequestParams": {
                             "backend": "tse",
@@ -244,32 +157,12 @@ object DocumentSignerDocs {
                 value = Json.decodeFromString<DocumentSignerOnboardingRequest>(
                     """
                     {
-                        "iacaSigner": {
-                            "certificateData": {
-                                "country": "US",
-                                "commonName": "Example IACA",
-                                "notBefore": "2025-05-28T12:23:01Z",
-                                "notAfter": "2040-05-24T12:23:01Z",                                
-                                "issuerAlternativeNameConf": {
-                                    "uri": "https://iaca.example.com"
-                                }
-                            },
-                            "iacaKey": {
-                                "type": "jwk",
-                                "jwk": {
-                                    "kty": "EC",
-                                    "crv": "P-256",
-                                    "kid": "R_E_QZ-Ea6etoAdWfUHSjjexRYz447ffnnfIO9kxn_Y",
-                                    "x": "n_b1GmZTSEhioK3z8MGqcb7nxXqyjFaLR-OfKOnspwU",
-                                    "y": "nGRVvuHTtEAZ1HjgdLaLZnYxrkiRV_e4V2Wz0qVWa-M",
-                                    "d": "u-UvsghdzpSXv5HmG5ngvm4Dv8yyRYw9fKA6mdp1KWs"
-                                }
-                            }
-                        },
+                        "iacaSigner": $issuer,
                         "certificateData": {
                             "country": "US",
                             "commonName": "Example DS",
-                            "crlDistributionPointUri": "https://iaca.example.com/crl"
+                            "crlDistributionPointUri": "https://iaca.example.com/crl",
+                            "issuerUri": "$issuerUri"
                         },
                         "ecKeyGenRequestParams": {
                             "backend": "oci",
@@ -289,32 +182,12 @@ object DocumentSignerDocs {
                 value = Json.decodeFromString<DocumentSignerOnboardingRequest>(
                     """
                     {
-                        "iacaSigner": {
-                            "certificateData": {
-                                "country": "US",
-                                "commonName": "Example IACA",
-                                "notBefore": "2025-05-28T12:23:01Z",
-                                "notAfter": "2040-05-24T12:23:01Z",                                
-                                "issuerAlternativeNameConf": {
-                                    "uri": "https://iaca.example.com"
-                                }
-                            },
-                            "iacaKey": {
-                                "type": "jwk",
-                                "jwk": {
-                                    "kty": "EC",
-                                    "crv": "P-256",
-                                    "kid": "R_E_QZ-Ea6etoAdWfUHSjjexRYz447ffnnfIO9kxn_Y",
-                                    "x": "n_b1GmZTSEhioK3z8MGqcb7nxXqyjFaLR-OfKOnspwU",
-                                    "y": "nGRVvuHTtEAZ1HjgdLaLZnYxrkiRV_e4V2Wz0qVWa-M",
-                                    "d": "u-UvsghdzpSXv5HmG5ngvm4Dv8yyRYw9fKA6mdp1KWs"
-                                }
-                            }
-                        },
+                        "iacaSigner": $issuer,
                         "certificateData": {
                             "country": "US",
                             "commonName": "Example DS",
-                            "crlDistributionPointUri": "https://iaca.example.com/crl"
+                            "crlDistributionPointUri": "https://iaca.example.com/crl",
+                            "issuerUri": "$issuerUri"
                         },
                         "ecKeyGenRequestParams": {
                             "backend": "oci",
@@ -339,32 +212,12 @@ object DocumentSignerDocs {
                 value = Json.decodeFromString<DocumentSignerOnboardingRequest>(
                     """
                     {
-                        "iacaSigner": {
-                            "certificateData": {
-                                "country": "US",
-                                "commonName": "Example IACA",
-                                "notBefore": "2025-05-28T12:23:01Z",
-                                "notAfter": "2040-05-24T12:23:01Z",                                
-                                "issuerAlternativeNameConf": {
-                                    "uri": "https://iaca.example.com"
-                                }
-                            },
-                            "iacaKey": {
-                                "type": "jwk",
-                                "jwk": {
-                                    "kty": "EC",
-                                    "crv": "P-256",
-                                    "kid": "R_E_QZ-Ea6etoAdWfUHSjjexRYz447ffnnfIO9kxn_Y",
-                                    "x": "n_b1GmZTSEhioK3z8MGqcb7nxXqyjFaLR-OfKOnspwU",
-                                    "y": "nGRVvuHTtEAZ1HjgdLaLZnYxrkiRV_e4V2Wz0qVWa-M",
-                                    "d": "u-UvsghdzpSXv5HmG5ngvm4Dv8yyRYw9fKA6mdp1KWs"
-                                }
-                            }
-                        },
+                        "iacaSigner": $issuer,
                         "certificateData": {
                             "country": "US",
                             "commonName": "Example DS",
-                            "crlDistributionPointUri": "https://iaca.example.com/crl"
+                            "crlDistributionPointUri": "https://iaca.example.com/crl",
+                            "issuerUri": "$issuerUri"
                         },
                         "ecKeyGenRequestParams": {
                             "backend": "aws-rest-api",
@@ -387,32 +240,12 @@ object DocumentSignerDocs {
                 value = Json.decodeFromString<DocumentSignerOnboardingRequest>(
                     """
                     {
-                        "iacaSigner": {
-                            "certificateData": {
-                                "country": "US",
-                                "commonName": "Example IACA",
-                                "notBefore": "2025-05-28T12:23:01Z",
-                                "notAfter": "2040-05-24T12:23:01Z",                                
-                                "issuerAlternativeNameConf": {
-                                    "uri": "https://iaca.example.com"
-                                }
-                            },
-                            "iacaKey": {
-                                "type": "jwk",
-                                "jwk": {
-                                    "kty": "EC",
-                                    "crv": "P-256",
-                                    "kid": "R_E_QZ-Ea6etoAdWfUHSjjexRYz447ffnnfIO9kxn_Y",
-                                    "x": "n_b1GmZTSEhioK3z8MGqcb7nxXqyjFaLR-OfKOnspwU",
-                                    "y": "nGRVvuHTtEAZ1HjgdLaLZnYxrkiRV_e4V2Wz0qVWa-M",
-                                    "d": "u-UvsghdzpSXv5HmG5ngvm4Dv8yyRYw9fKA6mdp1KWs"
-                                }
-                            }
-                        },
+                        "iacaSigner": $issuer,
                         "certificateData": {
                             "country": "US",
                             "commonName": "Example DS",
-                            "crlDistributionPointUri": "https://iaca.example.com/crl"
+                            "crlDistributionPointUri": "https://iaca.example.com/crl",
+                            "issuerUri": "$issuerUri"
                         },
                         "ecKeyGenRequestParams": {
                             "backend": "aws-rest-api",
@@ -434,32 +267,12 @@ object DocumentSignerDocs {
                 value = Json.decodeFromString<DocumentSignerOnboardingRequest>(
                     """
                     {
-                        "iacaSigner": {
-                            "certificateData": {
-                                "country": "US",
-                                "commonName": "Example IACA",
-                                "notBefore": "2025-05-28T12:23:01Z",
-                                "notAfter": "2040-05-24T12:23:01Z",                                
-                                "issuerAlternativeNameConf": {
-                                    "uri": "https://iaca.example.com"
-                                }
-                            },
-                            "iacaKey": {
-                                "type": "jwk",
-                                "jwk": {
-                                    "kty": "EC",
-                                    "crv": "P-256",
-                                    "kid": "R_E_QZ-Ea6etoAdWfUHSjjexRYz447ffnnfIO9kxn_Y",
-                                    "x": "n_b1GmZTSEhioK3z8MGqcb7nxXqyjFaLR-OfKOnspwU",
-                                    "y": "nGRVvuHTtEAZ1HjgdLaLZnYxrkiRV_e4V2Wz0qVWa-M",
-                                    "d": "u-UvsghdzpSXv5HmG5ngvm4Dv8yyRYw9fKA6mdp1KWs"
-                                }
-                            }
-                        },
+                        "iacaSigner": $issuer,
                         "certificateData": {
                             "country": "US",
                             "commonName": "Example DS",
-                            "crlDistributionPointUri": "https://iaca.example.com/crl"
+                            "crlDistributionPointUri": "https://iaca.example.com/crl",
+                            "issuerUri": "$issuerUri"
                         },
                         "ecKeyGenRequestParams": {
                             "backend": "azure",
@@ -488,31 +301,7 @@ object DocumentSignerDocs {
                 example(
                     name = "Required data fields & local secp256r1 JWK signing key"
                 ) {
-                    value = Json.decodeFromString<DocumentSignerOnboardingResponse>(
-                        """
-                        {
-                            "documentSignerKey": {
-                                "type": "jwk",
-                                "jwk": {
-                                    "kty": "EC",
-                                    "d": "ZSHgIcRvbwV9s224kHUaFqkEPShCAdwXocGl_w3M42Q",
-                                    "crv": "P-256",
-                                    "kid": "pX99OZjL2iNqM7OMkE1r1rYyuAObvPntewcDHdc2bMM",
-                                    "x": "GWKpdL3jPoPJ5wKgSA-jxS2jgp-ZUDE6sIQbeB86vF0",
-                                    "y": "F3xAwH96_xVciV7mFQslU_eRQgP-5pSZiNf8bjMoGfo"
-                                }
-                            },
-                            "certificatePEM": "-----BEGIN CERTIFICATE-----\nMIICCDCCAa2gAwIBAgIUDo8kr194t6sttt6KL3YcnMtcaYYwCgYIKoZIzj0EAwIwJDELMAkGA1UEBhMCVVMxFTATBgNVBAMMDEV4YW1wbGUgSUFDQTAeFw0yNTA1MjkwNzE4MzlaFw0yNjA4MjkwNzE4MzlaMCIxCzAJBgNVBAYTAlVTMRMwEQYDVQQDDApFeGFtcGxlIERTMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEGWKpdL3jPoPJ5wKgSA+jxS2jgp+ZUDE6sIQbeB86vF0XfEDAf3r/FVyJXuYVCyVT95FCA/7mlJmI1/xuMygZ+qOBvjCBuzAfBgNVHSMEGDAWgBSMIxGx+iVN4rkOzoyo5aPk3HTUFDAdBgNVHQ4EFgQU7S49LSeg/e0onfT44FVbL/rSKnswDgYDVR0PAQH/BAQDAgeAMCMGA1UdEgQcMBqGGGh0dHBzOi8vaWFjYS5leGFtcGxlLmNvbTAVBgNVHSUBAf8ECzAJBgcogYxdBQECMC0GA1UdHwQmMCQwIqAgoB6GHGh0dHBzOi8vaWFjYS5leGFtcGxlLmNvbS9jcmwwCgYIKoZIzj0EAwIDSQAwRgIhAMuSq75BPBXXBWGtIMd57fhRqpKf3Yzl3ldDdoQsK2xEAiEA/dmWLMLiJPV3UzmQS5MUHtn611z0VlL/k3YAdaVJ51c=\n-----END CERTIFICATE-----\n",
-                            "certificateData": {
-                                "country": "US",
-                                "commonName": "Example DS",
-                                "notBefore": "2025-05-29T07:18:39Z",
-                                "notAfter": "2026-05-29T07:18:39Z",                                      
-                                "crlDistributionPointUri": "https://iaca.example.com/crl"
-                            }
-                        }
-                    """.trimIndent()
-                    )
+                    value = response
                 }
             }
         }

@@ -1,18 +1,20 @@
 package id.walt.policies2.vc.policies
 
+import id.walt.certificate.x509.X509CertificateUtil
+import id.walt.trust.model.SourceAcceptancePolicy
+import id.walt.trust.model.SourceLoadOptions
 import id.walt.trust.model.TrustDecision
 import id.walt.trust.model.TrustedEntityType
 import id.walt.trust.service.DefaultTrustRegistryService
 import id.walt.trust.store.InMemoryTrustStore
-import id.walt.x509.CertificateDer
-import id.walt.x509.X509ValidationException
-import id.walt.x509.validateCertificateChain
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.ktor.client.*
-import io.ktor.client.request.*
-import io.ktor.client.statement.*
-import kotlinx.serialization.json.*
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlin.time.Clock
+import id.walt.certificate.x509.truststore.InMemoryTrustStore as X509TrustStore
 
 private val log = KotlinLogging.logger { }
 
@@ -28,11 +30,21 @@ actual object ETSITrustListInlineResolver {
         expectedServiceType: String?,
         allowStaleSource: Boolean,
         requireAuthenticated: Boolean,
-        validateSignatures: Boolean
+        validateSignatures: Boolean,
+        trustedSourceSignerCertificates: List<String>,
+        publicKeyJwk: String?
     ): Result<JsonElement> {
         // Create an ephemeral trust registry for this verification request
         val trustStore = InMemoryTrustStore()
         val trustService = DefaultTrustRegistryService(trustStore)
+        val loadOptions = SourceLoadOptions(
+            acceptancePolicy = when {
+                !validateSignatures -> SourceAcceptancePolicy.ALLOW_UNVERIFIED
+                trustedSourceSignerCertificates.isNotEmpty() -> SourceAcceptancePolicy.REQUIRE_AUTHENTICATED
+                else -> SourceAcceptancePolicy.ALLOW_UNSIGNED
+            },
+            trustedSignerCertificates = trustedSourceSignerCertificates
+        )
         
         // Load all trust lists, counting how many succeed
         var loadedCount = 0
@@ -45,7 +57,7 @@ actual object ETSITrustListInlineResolver {
                     trustService.loadSourceFromUrl(
                         sourceId = sourceId,
                         url = source,
-                        validateSignature = validateSignatures
+                        options = loadOptions
                     )
                 } else {
                     log.debug { "Loading trust list from inline content (${source.length} chars)" }
@@ -53,7 +65,7 @@ actual object ETSITrustListInlineResolver {
                         sourceId = sourceId,
                         content = source,
                         sourceUrl = null,
-                        validateSignature = validateSignatures
+                        options = loadOptions
                     )
                 }
 
@@ -82,43 +94,22 @@ actual object ETSITrustListInlineResolver {
             runCatching { TrustedEntityType.valueOf(it) }.getOrNull()
         }
         
-        // Resolve certificate chain
-        for ((index, certPem) in certificateChain.withIndex()) {
-            log.debug { "Checking certificate at index $index via inline resolution" }
-            
-            val decision = trustService.resolveByCertificate(
-                certificatePemOrDer = certPem,
+        val decision = if (publicKeyJwk != null) {
+            trustService.resolveByPublicKey(
+                jwk = publicKeyJwk,
                 instant = Clock.System.now(),
                 expectedEntityType = entityType,
                 expectedServiceType = expectedServiceType
             )
-            
-            val decisionCode = decision.decision.name
-            
-            if (decisionCode == "TRUSTED" || (decisionCode == "STALE_SOURCE" && allowStaleSource)) {
-                // Security check: if the trusted certificate is not the leaf (index 0),
-                // we must verify the chain from leaf to this trusted certificate
-                if (index > 0) {
-                    val chainValidation = validateCertificateChainToIndex(certificateChain, index)
-                    if (!chainValidation.first) {
-                        log.warn { "Certificate chain validation failed: ${chainValidation.second}" }
-                        // Continue checking other certificates in the chain
-                        continue
-                    }
-                    log.debug { "Certificate chain validated from leaf to trusted cert at index $index" }
-                }
-                
-                log.debug { "Found trusted certificate at chain index $index" }
-                return evaluateAndBuildResult(decision, allowStaleSource, requireAuthenticated)
-            }
-            
-            log.debug { "Certificate at index $index not trusted (decision: $decisionCode)" }
+        } else {
+            trustService.resolveCertificateChain(
+                certificateChainPemOrDer = certificateChain,
+                instant = Clock.System.now(),
+                expectedEntityType = entityType,
+                expectedServiceType = expectedServiceType
+            )
         }
-        
-        return Result.failure(ETSITrustListPolicyException(
-            "Certificate chain not trusted: no certificate in the chain (length: ${certificateChain.size}) " +
-            "was found in the inline trust lists (${trustLists.size} sources loaded), or chain validation failed"
-        ))
+        return evaluateAndBuildResult(decision, allowStaleSource, requireAuthenticated)
     }
     
     private fun isUrl(source: String): Boolean {
@@ -134,6 +125,15 @@ actual object ETSITrustListInlineResolver {
         val decisionCode = decision.decision.name
         val freshness = decision.sourceFreshness.name
         val authenticity = decision.authenticity.name
+
+        if (authenticity == "FAILED") {
+            return Result.failure(ETSITrustListPolicyException("Trust source authenticity validation failed"))
+        }
+        if (requireAuthenticated && authenticity != "AUTHENTICATED") {
+            return Result.failure(ETSITrustListPolicyException(
+                "Trust source authenticity not validated (got: $authenticity)"
+            ))
+        }
         
         return when (decisionCode) {
             "TRUSTED" -> {
@@ -144,10 +144,6 @@ actual object ETSITrustListInlineResolver {
                 } else if (freshness == "EXPIRED") {
                     Result.failure(ETSITrustListPolicyException(
                         "Trust source has expired"
-                    ))
-                } else if (requireAuthenticated && authenticity != "VALIDATED") {
-                    Result.failure(ETSITrustListPolicyException(
-                        "Trust source authenticity not validated (got: $authenticity)"
                     ))
                 } else {
                     Result.success(buildSuccessJson(decision))
@@ -213,6 +209,8 @@ actual object ETSITrustListInlineResolver {
 /**
  * JVM implementation of certificate chain validation using waltid-x509 library.
  * Uses PKIX path building and validation for proper certificate chain verification.
+ * @param certificateChain List of PEM-encoded certificates
+ * @param trustedIndex Index of the first trusted certificate in the chain 0 -> leaf, 1 -> intermediate, etc. last -> root.
  */
 actual fun validateCertificateChainToIndex(
     certificateChain: List<String>,
@@ -222,35 +220,22 @@ actual fun validateCertificateChainToIndex(
         // The leaf certificate itself is trusted, no chain to validate
         return true to null
     }
-    
+
     if (trustedIndex >= certificateChain.size) {
         return false to "Trusted index $trustedIndex is out of bounds (chain size: ${certificateChain.size})"
     }
-    
-    try {
-        // Convert PEM strings to CertificateDer
-        val certs = certificateChain.take(trustedIndex + 1).map { pem ->
-            CertificateDer.fromPEMEncodedString(pem)
-        }
-        
-        val leaf = certs.first()
-        val chain = certs.drop(1).dropLast(1)  // Intermediates (exclude leaf and trust anchor)
-        val trustAnchor = listOf(certs.last())  // The trusted certificate is our anchor
-        
-        // Use waltid-x509 PKIX validation
-        validateCertificateChain(
-            leaf = leaf,
-            chain = chain,
-            trustAnchors = trustAnchor,
-            enableTrustedChainRoot = false,  // We provide explicit trust anchor
-            enableSystemTrustAnchors = false,
-            enableRevocation = false  // TODO: Consider enabling for production
-        )
-        
-        return true to null
-    } catch (e: X509ValidationException) {
-        return false to "Certificate chain validation failed: ${e.message}"
-    } catch (e: Exception) {
-        return false to "Certificate chain validation error: ${e.message}"
+
+    // Convert PEM strings to CertificateDer
+    val certs = certificateChain.map {
+        X509CertificateUtil.parseCertificatePem(it)
     }
+
+    val trustStore = X509TrustStore(certs.subList(trustedIndex, certs.size))
+    val validationResult = runBlocking {
+        X509CertificateUtil.validateCertificateChain(certs, trustStore)
+    }
+    val validationMessage = validationResult.log.map {
+        "${it.severity} ${it.subjectDn} (${it.validatorId}):  ${it.message}"
+    }.reduce { acc, line -> "$acc\n$line" }
+    return validationResult.valid to validationMessage
 }

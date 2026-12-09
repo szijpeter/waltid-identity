@@ -1,116 +1,96 @@
 {
-  "issuer": {
+  "issuer2": {
     "api": {
-      "issuerApi": {
-        "image": {
-          "tag": "latest"
-        }
+      "image": {
+        "tag": "latest"
       }
     },
     "ingress": {
-      "host": "issuer.portal.test.waltid.cloud",
+      "host": "issuer2.portal.test.waltid.cloud",
       "clusterIssuer": "letsencrypt-prod",
       "tls": [
         {
-          "secretName": "issuer-tls-secret",
+          "secretName": "issuer2-tls-secret",
           "hosts": [
-            "issuer.portal.test.waltid.cloud"
+            "issuer2.portal.test.waltid.cloud"
           ]
         }
       ]
     }
   },
-  "verifier": {
-    "webConfig": {
-      "verifierServiceConf": "baseUrl = \"https://verifier.portal.test.waltid.cloud\"",
-      "entraConf": "callbackUrl = \"https://verifier.portal.test.waltid.cloud/entra/verification-callback/\""
-    },
+  "verifier2": {
     "api": {
-      "verifierApi": {
-        "image": {
-          "tag": "latest"
-        }
+      "image": {
+        "tag": "latest"
       }
     },
     "ingress": {
-      "host": "verifier.portal.test.waltid.cloud",
+      "host": "verifier2.portal.test.waltid.cloud",
       "clusterIssuer": "letsencrypt-prod",
       "tls": [
         {
-          "secretName": "verifier-tls-secret",
+          "secretName": "verifier2-tls-secret",
           "hosts": [
-            "verifier.portal.test.waltid.cloud"
+            "verifier2.portal.test.waltid.cloud"
           ]
         }
       ]
     }
   },
-  "portal": {
+  "portal2": {
     "env": {
-      "NEXT_PUBLIC_VC_REPO": "https://credentials.walt.id",
-      "NEXT_PUBLIC_ISSUER": "https://issuer.portal.test.waltid.cloud",
-      "NEXT_PUBLIC_VERIFIER": "https://verifier.portal.test.waltid.cloud",
-      "NEXT_PUBLIC_WALLET": "https://wallet.test.waltid.cloud"
+      "NUXT_PUBLIC_ISSUER_BASE": "https://issuer2.portal.test.waltid.cloud",
+      "NUXT_PUBLIC_VERIFIER_BASE": "https://verifier2.portal.test.waltid.cloud",
+      "NUXT_PUBLIC_WALLET_URL": "https://wallet2.test.waltid.cloud"
     },
-    "image": {
-      "tag": "latest"
+    "api": {
+      "image": {
+        "tag": "latest"
+      }
     },
     "ingress": {
-      "host": "portal.test.waltid.cloud",
+      "host": "portal2.test.waltid.cloud",
       "clusterIssuer": "letsencrypt-prod",
       "tls": [
         {
-          "secretName": "portal-tls-secret",
+          "secretName": "portal2-tls-secret",
           "hosts": [
-            "portal.test.waltid.cloud"
+            "portal2.test.waltid.cloud"
           ]
         }
       ]
     }
   },
-  "web-wallet": {
-    "walletConfig": {
-      "oidcConf": "publicBaseUrl = \"https://wallet-dev.test.waltid.cloud\"\nproviderName = keycloak\noidcRealm = \"https://keycloak.walt-test.cloud/realms/waltid-keycloak-ktor\"\noidcJwks = \"${oidcRealm}/protocol/openid-connect/certs\"\nauthorizeUrl = \"${oidcRealm}/protocol/openid-connect/auth\"\naccessTokenUrl = \"${oidcRealm}/protocol/openid-connect/token\"\nlogoutUrl = \"${oidcRealm}/protocol/openid-connect/logout\"\nclientId = \"wallet_backend_prod\"\nclientSecret = \"__DEFAULT_KEYCLOAK_CLIENT_SECRET__\"\nkeycloakUserApi = \"https://keycloak.walt-test.cloud/admin/realms/waltid-keycloak-ktor/users\"\njwksCache = {\n    cacheSize = 10\n    cacheExpirationHours = 24\n    rateLimit: {\n        bucketSize: 10\n        refillRateMinutes: 1\n    }\n}",
-      "authConf": "encryptionKey = \"<128 bit -- key>\"\nsignKey = \"<128 bit -- key>\"\ntokenKey = \"<a - longer 256+ bit key or rsa private key in jwk format- here>\"\ntokenLifetime = \"30\"\naudTokenClaim = \"audience value\"\nissTokenClaim = \"issuer value\""
-    },
-    "web": {
-      "credentialsRepository": {
-        "host": "credentials.walt.id"
-      },
-      "devUi": {
-        "host": "wallet-dev.test.waltid.cloud",
-        "image": {
-          "tag": "latest"
-        }
-      },
-      "demoUi": {
-        "host": "wallet.test.waltid.cloud",
-        "image": {
-          "tag": "latest"
-        }
+  "wallet-api2": {
+    "api": {
+      "image": {
+        "tag": "latest"
       }
+    },
+    "configFiles": {
+      "auth.conf": "signingKey = __DEFAULT_WALLET2_AUTH_SIGNING_KEY__\ntokenExpiry = \"PT24H\""
+    },
+    "ingress": {
+      "host": "wallet2.test.waltid.cloud"
+    }
+  },
+  "wallet2": {
+    "env": {
+      "WALLET_API2_PUBLIC_URL": "https://wallet2.test.waltid.cloud"
     },
     "api": {
-      "walletApi": {
-        "image": {
-          "tag": "latest"
-        }
-      }
-    },
-    "pvc": {
-      "dataVolumeClaim": {
-        "accessMode": "ReadWriteOnce",
-        "storageClass": "azure-managed-standardssd-retain"
+      "image": {
+        "tag": "latest"
       }
     },
     "ingress": {
+      "host": "wallet2.test.waltid.cloud",
       "clusterIssuer": "letsencrypt-prod",
       "tls": [
         {
-          "secretName": "wallet-tls-secret",
+          "secretName": "wallet2-tls-secret",
           "hosts": [
-            "web-wallet.test.waltid.cloud",
-            "wallet.test.waltid.cloud"
+            "wallet2.test.waltid.cloud"
           ]
         }
       ]

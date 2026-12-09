@@ -2,10 +2,23 @@ package id.walt.policies2.vc.policies
 
 import id.walt.credentials.formats.DigitalCredential
 import id.walt.credentials.formats.MdocsCredential
+import id.walt.credentials.keyresolver.Crypto2JwtKeyResolver
+import id.walt.credentials.keyresolver.JwtKeyResolutionSource
+import id.walt.credentials.keyresolver.resolvers.X5CKeyResolver
 import id.walt.credentials.signatures.CoseCredentialSignature
 import id.walt.credentials.signatures.JwtBasedSignature
 import id.walt.crypto.utils.Base64Utils.decodeFromBase64
 import id.walt.crypto.utils.Base64Utils.encodeToBase64
+import id.walt.crypto2.CryptoRuntime
+import id.walt.crypto2.jose.CompactJws
+import id.walt.crypto2.jose.JwsAlgorithm
+import id.walt.crypto2.jose.Jwk
+import id.walt.crypto2.keys.EncodedKey
+import id.walt.crypto2.keys.Key
+import id.walt.crypto2.keys.toPublicJwk
+import id.walt.crypto2.providers.cryptography.defaultSoftwareKeyProviders
+import id.walt.did.dids.document.models.verification.relationship.VerificationRelationshipType
+import id.walt.w3c.schemes.JwsSignatureScheme
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.client.*
 import io.ktor.client.call.*
@@ -24,8 +37,9 @@ private val log = KotlinLogging.logger { }
  * A verification policy that validates credential issuer certificates against an
  * ETSI Trust List (TSL/LoTE).
  *
- * This policy extracts the signing certificate from the credential's x5c chain,
- * computes its SHA-256 fingerprint, and resolves trust status.
+ * This policy resolves trust for the key that signed the credential: its x5c
+ * certificate chain, or, for a JWT issuer identified by a DID or HTTPS issuer
+ * metadata without a matching x5c chain, the issuer's public key.
  *
  * ## Trust Resolution Modes
  *
@@ -42,11 +56,13 @@ private val log = KotlinLogging.logger { }
  *
  * @property trustRegistryUrl Optional base URL of the waltid-trust-registry-service
  *   (e.g., `http://localhost:8080` or `https://trust.example.com`).
- *   The policy will call `POST {trustRegistryUrl}/trust-registry/resolve/certificate`.
+ *   The policy will call `POST {trustRegistryUrl}/trust-registry/resolve/certificate-chain`.
  *
  * @property trustLists Optional list of trust list sources to load inline.
  *   Each entry can be either:
- *   - A URL (starting with `http://` or `https://`) to fetch the trust list
+ *   - A URL (starting with `http://` or `https://`) to fetch the trust list. On the JVM, a URL that resolves
+ *     to a loopback or private-network address is refused unless the deployment's `network-fetch-guard.conf`
+ *     allows it; link-local and cloud metadata addresses are always refused.
  *   - Raw content (XML or JSON) of a trust list
  *   Auto-detects format: TSL XML, LoTE JSON, LoTE XML.
  *
@@ -59,10 +75,12 @@ private val log = KotlinLogging.logger { }
  *   will still be considered trusted with a warning. Default: `false`.
  *
  * @property requireAuthenticated If `true`, the trust source must have
- *   `authenticityState = VALIDATED`. Default: `false` (SKIPPED_DEMO also accepted).
+ *   `authenticityState = AUTHENTICATED`. Default: `false`.
  *
- * @property validateSignatures If `true`, XMLDSig signatures are validated when
- *   loading trust lists in inline mode. Default: `true`.
+ * @property validateSignatures If `true`, XMLDSig or supported signed-source envelopes
+ *   are validated when loading trust lists in inline mode. Default: `true`.
+ * @property trustedSourceSignerCertificates PEM or Base64-DER certificates trusted to
+ *   sign compact-JWS LoTE sources in inline mode.
  *
  * ## Usage Examples
  *
@@ -80,7 +98,7 @@ private val log = KotlinLogging.logger { }
  * {
  *   "policy": "etsi-trust-list",
  *   "trustLists": [
- *     "https://www.signatur.rtr.at/currenttl.xml",
+ *     "https://www.signatur.rtr.at/vertrauensliste.xml",
  *     "https://ewc-consortium.github.io/ewc-trust-list/EWC-TL"
  *   ],
  *   "expectedEntityType": "WALLET_PROVIDER"
@@ -107,7 +125,8 @@ data class ETSITrustListPolicy(
     val expectedServiceType: String? = null,
     val allowStaleSource: Boolean = false,
     val requireAuthenticated: Boolean = false,
-    val validateSignatures: Boolean = true
+    val validateSignatures: Boolean = true,
+    val trustedSourceSignerCertificates: List<String> = emptyList()
 ) : CredentialVerificationPolicy2() {
 
     override val id = "etsi-trust-list"
@@ -131,9 +150,10 @@ data class ETSITrustListPolicy(
         log.debug { "Verifying credential with ETSI Trust List policy" }
 
         try {
-            // Extract the full certificate chain from credential
-            val certificateChain = extractCertificateChain(credential)
-            log.debug { "Certificate chain has ${certificateChain.size} certificate(s)" }
+            // Extract the trust material for the key that signed the credential: its certificate
+            // chain (x5c) or, for JWT issuers without a matching x5c, the resolved public key.
+            val trustMaterial = extractTrustMaterial(credential)
+            log.debug { "Extracted issuer trust material: $trustMaterial" }
 
             // Look up an injected TrustRegistryServiceResolver (e.g. provided by the enterprise verifier)
             val injectedResolver =
@@ -144,19 +164,19 @@ data class ETSITrustListPolicy(
                 // 1. Remote service mode (explicit URL takes precedence)
                 trustRegistryUrl != null -> {
                     log.debug { "Using remote trust registry: $trustRegistryUrl" }
-                    resolveViaRemoteService(certificateChain)
+                    resolveViaRemoteService(trustMaterial)
                 }
 
                 // 2. Inline trust lists mode
                 !trustLists.isNullOrEmpty() -> {
                     log.debug { "Using inline trust lists (${trustLists.size} sources)" }
-                    resolveViaInlineTrustLists(certificateChain)
+                    resolveViaInlineTrustLists(trustMaterial)
                 }
 
                 // 3. Injected resolver mode (supplied via PolicyExecutionContext by e.g. the enterprise verifier)
                 injectedResolver != null -> {
                     log.debug { "Using injected trust registry service resolver" }
-                    resolveViaInjectedResolver(certificateChain, injectedResolver)
+                    resolveViaInjectedResolver(trustMaterial, injectedResolver)
                 }
 
                 // 4. No trust source configured
@@ -184,56 +204,30 @@ data class ETSITrustListPolicy(
     // Resolution Mode: Remote Service
     // ---------------------------------------------------------------------------
 
-    private suspend fun resolveViaRemoteService(certificateChain: List<String>): Result<JsonElement> {
-        // Query trust registry with each certificate in the chain, starting from leaf
-        // But ONLY accept trust if we can validate the chain from leaf to trusted cert
-        for ((index, certPem) in certificateChain.withIndex()) {
-            log.debug { "Checking certificate at index $index via remote service" }
-            
-            val decision = queryTrustRegistry(certPem, trustRegistryUrl!!)
-            
-            if (decision.decision == "TRUSTED" || 
-                (decision.decision == "STALE_SOURCE" && allowStaleSource)) {
-                
-                // Security check: if the trusted certificate is not the leaf (index 0),
-                // we must verify the chain from leaf to this trusted certificate
-                if (index > 0) {
-                    val chainValidation = validateCertificateChainToIndex(certificateChain, index)
-                    if (!chainValidation.first) {
-                        log.warn { "Certificate chain validation failed: ${chainValidation.second}" }
-                        // Continue checking other certificates in the chain
-                        continue
-                    }
-                    log.debug { "Certificate chain validated from leaf to trusted cert at index $index" }
-                }
-                
-                log.debug { "Found trusted certificate at chain index $index" }
-                return evaluateDecision(decision)
-            }
-            
-            log.debug { "Certificate at index $index not trusted (decision: ${decision.decision})" }
+    private suspend fun resolveViaRemoteService(trustMaterial: IssuerTrustMaterial): Result<JsonElement> {
+        val decision = when (trustMaterial) {
+            is IssuerTrustMaterial.CertificateChain -> queryTrustRegistry(trustMaterial.pemChain, trustRegistryUrl!!)
+            is IssuerTrustMaterial.PublicKey -> queryTrustRegistryByPublicKey(trustMaterial.jwk, trustRegistryUrl!!)
         }
-        
-        return Result.failure(ETSITrustListPolicyException(
-            "Certificate chain not trusted: no certificate in the chain (length: ${certificateChain.size}) " +
-            "was found in the ETSI trust list, or chain validation failed"
-        ))
+        return evaluateDecision(decision)
     }
 
     // ---------------------------------------------------------------------------
     // Resolution Mode: Inline Trust Lists (JVM only - uses waltid-trust-registry lib)
     // ---------------------------------------------------------------------------
 
-    private suspend fun resolveViaInlineTrustLists(certificateChain: List<String>): Result<JsonElement> {
+    private suspend fun resolveViaInlineTrustLists(trustMaterial: IssuerTrustMaterial): Result<JsonElement> {
         // This uses expect/actual to delegate to JVM implementation
         return ETSITrustListInlineResolver.resolve(
-            certificateChain = certificateChain,
+            certificateChain = (trustMaterial as? IssuerTrustMaterial.CertificateChain)?.pemChain ?: emptyList(),
+            publicKeyJwk = (trustMaterial as? IssuerTrustMaterial.PublicKey)?.jwk,
             trustLists = trustLists!!,
             expectedEntityType = expectedEntityType,
             expectedServiceType = expectedServiceType,
             allowStaleSource = allowStaleSource,
             requireAuthenticated = requireAuthenticated,
-            validateSignatures = validateSignatures
+            validateSignatures = validateSignatures,
+            trustedSourceSignerCertificates = trustedSourceSignerCertificates
         )
     }
 
@@ -242,64 +236,43 @@ data class ETSITrustListPolicy(
     // ---------------------------------------------------------------------------
 
     private suspend fun resolveViaInjectedResolver(
-        certificateChain: List<String>,
+        trustMaterial: IssuerTrustMaterial,
         resolver: TrustRegistryServiceResolver
     ): Result<JsonElement> {
-        for ((index, certPem) in certificateChain.withIndex()) {
-            log.debug { "Checking certificate at index $index via injected resolver" }
-
-            val decision = resolver.resolveCertificate(
-                certificatePem = certPem,
+        val decision = when (trustMaterial) {
+            is IssuerTrustMaterial.CertificateChain -> resolver.resolveCertificateChain(
+                certificateChainPem = trustMaterial.pemChain,
                 expectedEntityType = expectedEntityType,
                 expectedServiceType = expectedServiceType
             )
-
-            if (decision.decision == "TRUSTED" ||
-                (decision.decision == "STALE_SOURCE" && allowStaleSource)) {
-
-                // Security check: if the trusted certificate is not the leaf (index 0),
-                // we must verify the chain from leaf to this trusted certificate
-                if (index > 0) {
-                    val chainValidation = validateCertificateChainToIndex(certificateChain, index)
-                    if (!chainValidation.first) {
-                        log.warn { "Certificate chain validation failed: ${chainValidation.second}" }
-                        // Continue checking other certificates in the chain
-                        continue
-                    }
-                    log.debug { "Certificate chain validated from leaf to trusted cert at index $index" }
-                }
-
-                log.debug { "Found trusted certificate at chain index $index" }
-                return evaluateDecision(decision)
-            }
-
-            log.debug { "Certificate at index $index not trusted (decision: ${decision.decision})" }
+            is IssuerTrustMaterial.PublicKey -> resolver.resolveByPublicKey(
+                publicKeyJwk = trustMaterial.jwk,
+                expectedEntityType = expectedEntityType,
+                expectedServiceType = expectedServiceType
+            )
         }
-
-        return Result.failure(ETSITrustListPolicyException(
-            "Certificate chain not trusted: no certificate in the chain (length: ${certificateChain.size}) " +
-            "was found in the injected trust registry, or chain validation failed"
-        ))
+        return evaluateDecision(decision)
     }
 
     // ---------------------------------------------------------------------------
-    // Certificate Extraction
+    // Issuer Trust Material Extraction
     // ---------------------------------------------------------------------------
 
-    private suspend fun extractCertificateChain(credential: DigitalCredential): List<String> {
+    private suspend fun extractTrustMaterial(credential: DigitalCredential): IssuerTrustMaterial {
         val signature = credential.signature
-        
+
         return when {
             credential is MdocsCredential && signature is CoseCredentialSignature -> {
-                extractChainFromCoseSignature(signature)
+                IssuerTrustMaterial.CertificateChain(extractChainFromCoseSignature(signature))
             }
             signature is JwtBasedSignature -> {
-                extractChainFromJwtHeader(signature.jwtHeader)
+                extractJwtTrustMaterial(signature, credential)
             }
             else -> {
                 throw ETSITrustListPolicyException(
                     "Unsupported credential type for ETSI Trust List verification. " +
-                    "Supported: mDoc with COSE x5c, SD-JWT with x5c header, JWT VC with x5c header. " +
+                    "Supported: mDoc with COSE x5chain, SD-JWT VC / JWT VC with an x5c header or a resolvable " +
+                    "DID / HTTPS issuer key. " +
                     "Got: ${credential::class.simpleName} with ${signature?.let { it::class.simpleName } ?: "no signature"}"
                 )
             }
@@ -320,44 +293,120 @@ data class ETSITrustListPolicy(
         }
     }
 
-    private fun extractChainFromJwtHeader(jwtHeader: JsonObject?): List<String> {
-        if (jwtHeader == null) {
-            throw ETSITrustListPolicyException("JWT credential has no header")
-        }
-        
-        val x5cElement = jwtHeader["x5c"]
-            ?: throw ETSITrustListPolicyException(
-                "JWT has no x5c certificate chain in header. " +
-                "ETSI Trust List verification requires an x5c header with the issuer's certificate chain."
+    /**
+     * Extracts trust material for a JWT-based credential (SD-JWT VC, JWT VC): the key the
+     * credential was signed with, resolved via [Crypto2JwtKeyResolver] (DID resolution for a DID
+     * `iss`, then the `x5c` leaf certificate, then HTTPS well-known JWT VC issuer metadata).
+     *
+     * That key is represented by its `x5c` certificate chain when it was taken from `x5c`, or when
+     * the `x5c` leaf certificate holds it (e.g. a DID `iss` signing with its certified key).
+     * Otherwise — e.g. an issuer that signs with a `did:web` DID and identifies its signing key only
+     * via `kid` + `iss` — the public key itself is matched against the trust list by JWK thumbprint.
+     * An inline `jwk` header is intentionally not trusted here (`allowInlineJwk = false`): it is
+     * self-asserted and establishes no issuer identity on its own.
+     *
+     * Signer binding: this trust check is only sound if it covers the key the credential was signed
+     * with — otherwise an attacker could sign with a self-asserted key while trust is established for
+     * a different, trust-listed key or certificate. The key is resolved as the base `signature` policy
+     * resolves it: `JwsSignatureScheme.getIssuerCrypto2KeyInfo` on the signed JWT, with
+     * `Crypto2JwtKeyResolver` with `allowInlineJwk = false` and DID `assertionMethod` authorization,
+     * not on the parsed credential data,
+     * whose SD-JWT disclosures can add claims (such as `iss`) that the signed payload lacks. Resolving
+     * twice does not guarantee the same key, as a `did:web` document or HTTPS issuer metadata is
+     * fetched again, so the signed JWT is verified with the resolved key before its trust is checked.
+     * An `x5c` chain stands in for the key only when its leaf certificate holds it.
+     */
+    private suspend fun extractJwtTrustMaterial(
+        signature: JwtBasedSignature,
+        credential: DigitalCredential
+    ): IssuerTrustMaterial {
+        val signed = credential.signed
+            ?: throw ETSITrustListPolicyException("JWT credential is not signed")
+
+        val resolved = runCatching {
+            JwsSignatureScheme().getIssuerCrypto2KeyInfo(signed, keyResolver).resolved
+        }.getOrElse { cause ->
+            throw ETSITrustListPolicyException(
+                "The JWT issuer's public key could not be resolved: ${cause.message}. ETSI Trust List " +
+                "verification requires an x5c header or a resolvable issuer key (DID or HTTPS well-known " +
+                "JWT VC issuer metadata).",
+                cause
             )
-        
-        val x5cArray = x5cElement.jsonArray
-        if (x5cArray.isEmpty()) {
-            throw ETSITrustListPolicyException("JWT x5c header is empty")
         }
-        
-        log.debug { "Extracted ${x5cArray.size} certificate(s) from JWT x5c header" }
-        
-        return x5cArray.map { certElement ->
-            val certBase64 = certElement.jsonPrimitive.content
-            val derBytes = certBase64.decodeFromBase64()
-            buildPemCertificate(derBytes)
+        runCatching {
+            CompactJws.verify(signed.substringBefore('~'), resolved.key, JwsAlgorithm.entries.toSet())
+        }.getOrElse { cause ->
+            throw ETSITrustListPolicyException(
+                "The resolved JWT issuer key does not verify the credential signature: ${cause.message}",
+                cause
+            )
         }
+
+        val x5c = signature.jwtHeader?.get("x5c") as? JsonArray
+        val certificateChain = when {
+            resolved.source == JwtKeyResolutionSource.X5C -> resolved.certificateChain
+            x5c != null && x5cLeafHoldsKey(x5c, resolved.key) -> x5c.map { it.jsonPrimitive.content }
+            else -> null
+        }
+        if (certificateChain != null) {
+            log.debug { "Using the ${certificateChain.size}-certificate x5c chain of the ${resolved.source} issuer key" }
+            return IssuerTrustMaterial.CertificateChain(
+                certificateChain.map { buildPemCertificate(it.decodeFromBase64()) }
+            )
+        }
+
+        log.debug { "Resolved issuer public key via ${resolved.source} for trust list matching" }
+        return IssuerTrustMaterial.PublicKey(exportIssuerJwk(resolved.key).data.toByteArray().decodeToString())
+    }
+
+    /** Whether the leaf certificate of [x5c] holds [key], compared by RFC 7638 JWK thumbprint. */
+    private suspend fun x5cLeafHoldsKey(x5c: JsonArray, key: Key): Boolean = runCatching {
+        val leafKey = X5CKeyResolver.restoreKeyFromX5c(x5c, runtime)
+        Jwk.sha256Thumbprint(exportIssuerJwk(leafKey)) == Jwk.sha256Thumbprint(exportIssuerJwk(key))
+    }.getOrDefault(false)
+
+    private suspend fun exportIssuerJwk(key: Key): EncodedKey.Jwk {
+        val exporter = key.capabilities.publicKeyExporter
+            ?: throw ETSITrustListPolicyException("Resolved issuer key does not support public key export")
+        return exporter.exportPublicKey().toPublicJwk(key.spec)
     }
 
     // ---------------------------------------------------------------------------
     // Remote Service Query
     // ---------------------------------------------------------------------------
 
-    private suspend fun queryTrustRegistry(certificatePem: String, baseUrl: String): TrustDecisionResponse {
-        val url = "${baseUrl.trimEnd('/')}/trust-registry/resolve/certificate"
+    private suspend fun queryTrustRegistry(certificateChain: List<String>, baseUrl: String): TrustDecisionResponse {
+        val url = "${baseUrl.trimEnd('/')}/trust-registry/resolve/certificate-chain"
 
         log.debug { "Querying trust registry at: $url" }
 
         val response = sharedHttpClient.post(url) {
             contentType(ContentType.Application.Json)
-            setBody(TrustResolveRequest(
-                certificatePemOrDer = certificatePem,
+            setBody(TrustResolveChainRequest(
+                certificateChainPemOrDer = certificateChain,
+                expectedEntityType = expectedEntityType,
+                expectedServiceType = expectedServiceType
+            ))
+        }
+
+        if (!response.status.isSuccess()) {
+            throw ETSITrustListPolicyException(
+                "Trust registry returned HTTP ${response.status.value}: ${response.status.description}"
+            )
+        }
+
+        return response.body()
+    }
+
+    private suspend fun queryTrustRegistryByPublicKey(jwk: String, baseUrl: String): TrustDecisionResponse {
+        val url = "${baseUrl.trimEnd('/')}/trust-registry/resolve/public-key"
+
+        log.debug { "Querying trust registry (public key) at: $url" }
+
+        val response = sharedHttpClient.post(url) {
+            contentType(ContentType.Application.Json)
+            setBody(TrustResolvePublicKeyRequest(
+                publicKeyJwk = jwk,
                 expectedEntityType = expectedEntityType,
                 expectedServiceType = expectedServiceType
             ))
@@ -376,8 +425,20 @@ data class ETSITrustListPolicy(
     // Decision Evaluation
     // ---------------------------------------------------------------------------
 
-    private fun evaluateDecision(decision: TrustDecisionResponse): Result<JsonElement> {
-        log.debug { "Trust decision: ${decision.decision}, freshness: ${decision.sourceFreshness}, authenticity: ${decision.authenticity}" }
+    internal fun evaluateDecision(decision: TrustDecisionResponse): Result<JsonElement> {
+        val authenticity = decision.sourceAssurance?.authenticityState
+            ?: decision.authenticity
+            ?: "UNKNOWN"
+        log.debug { "Trust decision: ${decision.decision}, freshness: ${decision.sourceFreshness}, authenticity: $authenticity" }
+
+        if (authenticity == "FAILED") {
+            return Result.failure(ETSITrustListPolicyException("Trust source authenticity validation failed"))
+        }
+        if (requireAuthenticated && authenticity != "AUTHENTICATED") {
+            return Result.failure(ETSITrustListPolicyException(
+                "Trust source is not authenticated (got: $authenticity)"
+            ))
+        }
         
         return when (decision.decision) {
             "TRUSTED" -> {
@@ -388,10 +449,6 @@ data class ETSITrustListPolicy(
                 } else if (decision.sourceFreshness == "EXPIRED") {
                     Result.failure(ETSITrustListPolicyException(
                         "Trust source has expired"
-                    ))
-                } else if (requireAuthenticated && decision.authenticity != "VALIDATED") {
-                    Result.failure(ETSITrustListPolicyException(
-                        "Trust source authenticity not validated (got: ${decision.authenticity})"
                     ))
                 } else {
                     Result.success(buildSuccessResult(decision))
@@ -463,7 +520,11 @@ data class ETSITrustListPolicy(
                 })
             }
             put("sourceFreshness", JsonPrimitive(decision.sourceFreshness))
-            put("authenticity", JsonPrimitive(decision.authenticity))
+            put("authenticity", JsonPrimitive(
+                decision.sourceAssurance?.authenticityState
+                    ?: decision.authenticity
+                    ?: "UNKNOWN"
+            ))
             if (decision.warnings.isNotEmpty() || warning != null) {
                 put("warnings", buildJsonArray {
                     warning?.let { add(JsonPrimitive(it)) }
@@ -496,15 +557,43 @@ data class ETSITrustListPolicy(
     )
 
     @Serializable
+    data class TrustResolveChainRequest(
+        val certificateChainPemOrDer: List<String>,
+        val instant: String? = null,
+        val expectedEntityType: String? = null,
+        val expectedServiceType: String? = null
+    )
+
+    @Serializable
+    data class TrustResolvePublicKeyRequest(
+        val publicKeyJwk: String,
+        val instant: String? = null,
+        val expectedEntityType: String? = null,
+        val expectedServiceType: String? = null
+    )
+
+    @Serializable
     data class TrustDecisionResponse(
         val decision: String,
         val sourceFreshness: String = "UNKNOWN",
-        val authenticity: String = "UNKNOWN",
+        /** Legacy flat field returned by older trust-registry services. */
+        val authenticity: String? = null,
+        val sourceAssurance: SourceAssuranceDto? = null,
         val matchedSource: MatchedSourceDto? = null,
         val matchedEntity: MatchedEntityDto? = null,
         val matchedService: MatchedServiceDto? = null,
         val evidence: List<TrustEvidenceDto> = emptyList(),
         val warnings: List<String> = emptyList()
+    )
+
+    @Serializable
+    data class SourceAssuranceDto(
+        val signatureStatus: String = "NOT_CHECKED",
+        val signerTrust: String = "NOT_EVALUATED",
+        val authenticityState: String = "UNKNOWN",
+        val acceptancePolicy: String = "REQUIRE_AUTHENTICATED",
+        val accepted: Boolean = false,
+        val details: String? = null
     )
 
     @Serializable
@@ -559,7 +648,34 @@ data class ETSITrustListPolicy(
                 }
             }
         }
+
+        /**
+         * Resolves the key a JWT credential was signed with, as the base signature policy does
+         * (DID, x5c, HTTPS well-known JWT VC issuer metadata). Inline `jwk` headers are not
+         * trusted for trust-list matching, as they are self-asserted. DID keys must be authorized
+         * for assertionMethod, including methods embedded directly in that relationship.
+         */
+        private val keyResolver: Crypto2JwtKeyResolver by lazy {
+            Crypto2JwtKeyResolver(
+                allowInlineJwk = false,
+                didVerificationRelationship = VerificationRelationshipType.AssertionMethod,
+            )
+        }
+
+        /** Restores the x5c leaf certificate's key, to compare it with the resolved issuer key. */
+        private val runtime: CryptoRuntime by lazy { CryptoRuntime(defaultSoftwareKeyProviders()) }
     }
+}
+
+/**
+ * The issuer credential material extracted from a [DigitalCredential], used to resolve trust
+ * against an ETSI trust list — either an X.509 certificate chain (`x5c`), or a public key
+ * (JWK) resolved for issuers that identify their signing key via a DID or HTTPS issuer
+ * metadata instead of a certificate.
+ */
+private sealed class IssuerTrustMaterial {
+    data class CertificateChain(val pemChain: List<String>) : IssuerTrustMaterial()
+    data class PublicKey(val jwk: String) : IssuerTrustMaterial()
 }
 
 /**
@@ -569,12 +685,23 @@ data class ETSITrustListPolicy(
  * Callers of the verification pipeline (e.g. an enterprise verifier) supply an
  * implementation per request through [PolicyExecutionContext] under the
  * [PolicyServiceKey.TRUST_REGISTRY_RESOLVER] key; [ETSITrustListPolicy] looks it up
- * and invokes [resolveCertificate] when neither `trustRegistryUrl` nor `trustLists`
+ * and invokes [resolveCertificateChain] when neither `trustRegistryUrl` nor `trustLists`
  * is configured on the policy itself.
  */
 interface TrustRegistryServiceResolver {
-    suspend fun resolveCertificate(
-        certificatePem: String,
+    suspend fun resolveCertificateChain(
+        certificateChainPem: List<String>,
+        expectedEntityType: String?,
+        expectedServiceType: String?
+    ): ETSITrustListPolicy.TrustDecisionResponse
+
+    /**
+     * Resolves trust for an issuer identified only by its public key JWK — no certificate
+     * chain is available (e.g. a DID-based issuer registered in the trust list by public
+     * key alone, per ETSI TS 119 602).
+     */
+    suspend fun resolveByPublicKey(
+        publicKeyJwk: String,
         expectedEntityType: String?,
         expectedServiceType: String?
     ): ETSITrustListPolicy.TrustDecisionResponse
@@ -600,7 +727,9 @@ expect object ETSITrustListInlineResolver {
         expectedServiceType: String?,
         allowStaleSource: Boolean,
         requireAuthenticated: Boolean,
-        validateSignatures: Boolean
+        validateSignatures: Boolean,
+        trustedSourceSignerCertificates: List<String>,
+        publicKeyJwk: String? = null
     ): Result<JsonElement>
 }
 
@@ -612,6 +741,7 @@ expect object ETSITrustListInlineResolver {
  * @param trustedIndex Index of the trusted certificate in the chain
  * @return Pair of (isValid, errorMessage)
  */
+@Deprecated("Why trust some parts in the Chain? Not tested, never used")
 expect fun validateCertificateChainToIndex(
     certificateChain: List<String>,
     trustedIndex: Int

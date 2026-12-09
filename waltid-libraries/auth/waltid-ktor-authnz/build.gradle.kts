@@ -6,62 +6,64 @@ plugins {
 group = "id.walt"
 
 dependencies {
+    constraints {
+        implementation(identityLibs.vertx.core) {
+            because("Web3j's transitive Vert.x dependency is affected by CVE-2026-1002 and CVE-2026-6860")
+        }
+        implementation(identityLibs.rhino) {
+            because("Swagger Parser's transitive Rhino dependency is affected by CVE-2025-66453")
+        }
+    }
+
+    // Authentication exceptions carry their HTTP status
+    api(project(":waltid-libraries:waltid-library-commons"))
+
     // Auth methods
     // Core Web3j library
-    implementation("org.web3j:core:5.0.2")
+    implementation(identityLibs.web3j.core)
 
     // Optional: Web3j utils
-    implementation("org.web3j:utils:5.0.2")
+    implementation(identityLibs.web3j.utils)
 
 
     // RADIUS
-    implementation("org.aaa4j.radius:aaa4j-radius-client:0.4.0")
+    implementation(identityLibs.aaa4j.radius)
 
     // LDAP
-    implementation("org.apache.directory.api:apache-ldap-api:2.1.7") {
+    implementation(identityLibs.apache.ldap.api) {
         exclude("org.apache.mina:mina-core") // Manually updated due to security CVE
         exclude("org.apache.commons:commons-lang3") // Manually updated due to security CVE
     }
-    implementation("org.apache.mina:mina-core:2.2.5")
-    implementation("org.apache.commons:commons-lang3:3.20.0")
+    implementation(identityLibs.mina.core)
+    // Not used directly: pins the version ktor-openapi brings (CVE-2025-48924) for users of this library too.
+    implementation(identityLibs.commons.lang3)
 
     // TOTP/HOTP
-    implementation("com.atlassian:onetime:2.2.0")
+    implementation(identityLibs.onetime)
 
     // JWT
     implementation(project(":waltid-libraries:crypto:waltid-crypto"))
-    implementation(project(":waltid-services:waltid-service-commons"))
+    implementation(project(":waltid-libraries:crypto:waltid-crypto2"))
+    implementation(project(":waltid-libraries:crypto:waltid-jose"))
     implementation(identityLibs.nimbus.jose.jwt)
 
     // Cryptography
-    /*implementation(platform("dev.whyoleg.cryptography:cryptography-bom:0.4.0"))
-    implementation("dev.whyoleg.cryptography:cryptography-core")
-    implementation("dev.whyoleg.cryptography:cryptography-provider-jdk")*/
-    implementation("com.password4j:password4j:1.8.4")
+    implementation(identityLibs.password4j)
+    implementation(identityLibs.bouncycastle.prov)
     implementation(identityLibs.kotlincrypto.hash.sha2)
     implementation(identityLibs.kotlincrypto.random)
 
     // Ktor server
     implementation(identityLibs.ktor.server.core)
     implementation(identityLibs.ktor.server.auth)
-    implementation(identityLibs.ktor.server.authjwt)
-    //implementation("io.ktor:ktor-server-auth-ldap")
-    implementation(identityLibs.ktor.server.sessions)
-    implementation(identityLibs.ktor.server.auto.head.response)
-    implementation(identityLibs.ktor.server.double.receive)
-    implementation(identityLibs.ktor.server.host.common)
     implementation(identityLibs.ktor.server.status.pages)
-    implementation(identityLibs.ktor.server.cors)
-    implementation(identityLibs.ktor.server.default.headers)
-    implementation(identityLibs.ktor.server.forwarded.header)
-    implementation(identityLibs.ktor.server.call.logging)
     implementation(identityLibs.ktor.server.content.negotiation)
-    implementation(identityLibs.ktor.server.cio)
     implementation(identityLibs.ktor.server.html.builder)
 
     // Ktor client
     implementation(identityLibs.ktor.client.core)
-    implementation(identityLibs.ktor.client.apache)
+    // The engine of the OIDC and VC clients (`HttpClient {}` picks it from the classpath)
+    implementation(identityLibs.ktor.client.apache5)
     implementation(identityLibs.ktor.client.content.negotiation)
 
     // Ktor shared
@@ -69,21 +71,20 @@ dependencies {
 
     // Ktor server external
     implementation(identityLibs.smiley.ktor.openapi)
-    implementation(identityLibs.smiley.ktor.swaggerui)
-    implementation(identityLibs.smiley.ktor.redoc)
 
     // JSON
     implementation(identityLibs.kotlinx.serialization.json)
-    implementation(identityLibs.kotlinx.datetime)
-    implementation(identityLibs.jsonpathkt)
 
     // Logging
     implementation(identityLibs.klogging)
-    implementation(identityLibs.slf4j.klogging)
 
     // Redis
-    //implementation("eu.vendeli:rethis:0.3.3")
-    implementation("io.github.domgew:kedis:0.0.12")
+    implementation(identityLibs.kedis)
+
+    // Passkeys (WebAuthn). It parses the CBOR browsers send with Jackson 3, whose BOM it lifts to 3.2.1 (vulnerable
+    // core, databind and CBOR). The forced versions below only hold in this build, so the BOM is also published.
+    implementation(identityLibs.webauthn4j.core)
+    implementation(platform(identityLibs.jackson.bom.tools))
 
     /* --- Testing --- */
     testImplementation(identityLibs.ktor.client.logging)
@@ -91,10 +92,48 @@ dependencies {
 
     // Ktor
     testImplementation(identityLibs.ktor.server.cio)
+    // The example web app of the tests
+    testImplementation(identityLibs.smiley.ktor.swaggerui)
+    testImplementation(identityLibs.smiley.ktor.redoc)
+    testImplementation(identityLibs.ktor.server.auto.head.response)
+    testImplementation(identityLibs.ktor.server.double.receive)
+    testImplementation(identityLibs.unboundid.ldapsdk)
     testImplementation(identityLibs.ktor.server.test.host)
 
     // Kotlin
     testImplementation(kotlin("test"))
+    testImplementation(identityLibs.webauthn4j.test)
+}
+
+// Force-pin vulnerable transitive dependencies.
+//
+// web3j:core → tools.jackson.core:jackson-core / jackson-databind
+//   Pin both to the jackson-core-3 catalog version.
+//
+// web3j:core / ktor-openapi → com.fasterxml.jackson.core:jackson-core / jackson-databind
+//   Pin both to the jackson-core catalog version.
+//
+// web3j:core → org.bouncycastle:bcprov-jdk18on:1.80
+//   CWE-327 (broken crypto, CVSS 8.7), CWE-1240 (timing attack), CWE-90 (LDAP injection)
+//   Snyk said "no supported fix" at 1.80; 1.84 is now available
+//
+// webauthn4j → tools.jackson.dataformat:jackson-dataformat-cbor:3.2.1, allocation without limits
+//   (CVE-2026-68495, fixed in 3.2.2), and through its BOM core and databind 3.2.1. Pinned to the jackson-core-3
+//   catalog version as well; users of this library get it through the published BOM (see the dependencies).
+//
+// ktor-openapi → io.netty (4.2.x branch), pinned to the netty-4_2 catalog version.
+configurations.all {
+    resolutionStrategy.force(
+        identityLibs.jackson.core.tools,
+        identityLibs.jackson.databind.tools,
+        identityLibs.jackson.dataformat.cbor.tools,
+        identityLibs.jackson.core,
+        identityLibs.jackson.databind,
+        identityLibs.bouncycastle.prov,
+        identityLibs.netty.codec.compression,
+        identityLibs.netty.codec.http.v2,
+        identityLibs.netty.transport.classes.epoll,
+    )
 }
 
 mavenPublishing {
